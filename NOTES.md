@@ -975,3 +975,22 @@ POST /api/log /api/englog 写上面两个日志
    独立公共事件的 `map=0`，无法从地图进入，因此跳过快照生成。VX Ace、Wolf 和 RPG Maker XP 暂未支持。
 5. 游戏装在 `C:\Program Files` 下时写 `.stage` 需要管理员权限。
 6. 未签名 exe，首次运行可能弹 SmartScreen。
+
+## 7. 提交规范
+
+提交标题采用 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/v1.0.0/) 格式。
+
+```text
+<类型>(<范围>): <简短说明>
+```
+
+- 类型使用小写英文。常用类型有 `feat`（新增功能）、`fix`（修复问题）、`docs`（文档）、`refactor`（重构）、`test`（测试）和 `chore`（项目维护）。依赖与打包相关变更可用 `build`。
+- 范围可省略。需要标出主要模块时使用 `web`、`desktop`、`server`、`graph` 或 `replay`。标题可用中文，写清本次改动带来的变化。
+- 每次提交围绕一个目的。功能及其对应的文档、测试可以一起提交，独立的修复或维护分开提交。
+- 需要说明背景、验证结果或升级方法时，在标题后空一行写正文。破坏兼容性的改动在冒号前加 `!`，并在正文说明如何迁移。
+
+```text
+feat(web): 支持选择文件夹和输入路径添加游戏
+fix(replay): 修复切换地图后预览卡住的问题
+docs: 补充浏览器版启动说明
+```
