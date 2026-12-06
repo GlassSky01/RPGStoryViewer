@@ -469,6 +469,51 @@
   //   230 等待 / 长等待   直接清零，淡入淡出这类短等待保留
   //   205/505 移动路线    每帧走一整格，让「往前走一步」一帧到位
   //   201 场所移动        前缀期间吞掉，避免把场景换掉
+  function finishScroll() {
+    var map = $gameMap;
+    if (!map.isScrolling()) return;
+    var step = map.scrollDistance();
+    if (!(step > 0) || !isFinite(step) || !isFinite(map._scrollRest)) return;
+    // 引擎每帧走一整步，包括最后一帧。doScroll 处理地图边界和循环。
+    var distance = Math.ceil(map._scrollRest / step) * step;
+    if (map.isLoopHorizontal() && map._scrollDirection === 4 && distance > map.width()) {
+      // 循环向左的原生方法只补一次地图宽度。分开整圈，避免大距离得到负坐标。
+      var loops = Math.floor(distance / map.width());
+      if (map._parallaxLoopX) map._parallaxX -= loops * map.width();
+      distance %= map.width();
+    } else if (map.isLoopVertical() && map._scrollDirection === 8 && distance > map.height()) {
+      var loops = Math.floor(distance / map.height());
+      if (map._parallaxLoopY) map._parallaxY -= loops * map.height();
+      distance %= map.height();
+    }
+    map.doScroll(map._scrollDirection, distance);
+    map._scrollRest = 0;
+  }
+
+  function finishPictureMove(picture) {
+    if (!picture || !(picture._duration > 0)) return;
+    picture._x = picture._targetX;
+    picture._y = picture._targetY;
+    picture._scaleX = picture._targetScaleX;
+    picture._scaleY = picture._targetScaleY;
+    picture._opacity = picture._targetOpacity;
+    picture._duration = 0;
+  }
+
+  function finishPictureTone(picture) {
+    if (!picture || !(picture._toneDuration > 0)) return;
+    picture._tone = picture._toneTarget.slice();
+    picture._toneDuration = 0;
+  }
+
+  function settleGenerationVisuals() {
+    finishScroll();
+    $gameScreen._pictures.forEach(function (picture) {
+      finishPictureMove(picture);
+      finishPictureTone(picture);
+    });
+  }
+
   function patchInterpreter() {
     if (!window.Game_Interpreter) return;
 
@@ -491,7 +536,7 @@
     Game_Interpreter.prototype.executeCommand = function () {
       // 117 调公共事件时，真正的指令跑在子解释器里；判定要顺着解释器栈找
       var inChain = false;
-      var pn = S.active;
+      var pn = S.genPre || S.active;
       var gd = 0;
       while (pn && gd++ < 20) {
         if (pn === this) {
@@ -502,22 +547,34 @@
       }
       if (!inChain) return origExec.call(this);
 
-      if (S.phase === 'run') {
+      if (S.genPre || S.phase === 'run') {
         // 生成：整页只是要「跑完得到出口状态」，对话不显示——直接跳过 101+401，
         // 省掉每个对话框开窗/关窗的时间（一页 87 句能省二十多秒）
         var cr = this._list[this._index];
-        if (cr && cr.code === 101) {
+        if (!S.genPre && cr && cr.code === 101) {
           var kk = this._index + 1;
           while (kk < this._list.length && this._list[kk].code === 401) kk++;
           this._index = kk;
           return true;
         }
-        if (cr && cr.code === 102) {
+        if (!S.genPre && cr && cr.code === 102) {
           this._branch[this._indent] = S.pickChoice || 0;
           this._index++;
           return true;
         }
-        return origExec.call(this);
+        if (!cr) return origExec.call(this);
+        if (cr.code === 204) finishScroll();
+        var result = origExec.call(this);
+        if (cr.code === 204 && result) finishScroll();
+        var params = cr.parameters;
+        if (cr.code === 232 && params[11]) {
+          finishPictureMove($gameScreen.picture(params[0]));
+          this._waitCount = 0;
+        } else if (cr.code === 234 && params[3]) {
+          finishPictureTone($gameScreen.picture(params[0]));
+          this._waitCount = 0;
+        }
+        return result;
       }
 
       if (S.phase !== 'prefix') {
@@ -2146,6 +2203,8 @@
       va: $gameVariables._data.slice(),
       ss: JSON.parse(JSON.stringify($gameSelfSwitches._data || {})),
       p: [p._x, p._y, p._direction, p._transparent ? 1 : 0],
+      camera: [$gameMap._displayX, $gameMap._displayY, $gameMap._parallaxX, $gameMap._parallaxY,
+               $gameMap._scrollRest, $gameMap._scrollDirection, $gameMap._scrollSpeed],
       ev: $gameMap.events().map(function (e) {
         return [e.eventId(), e._pageIndex, e._x, e._y, e._direction, e._pattern, e._erased ? 1 : 0];
       }),
@@ -2261,6 +2320,16 @@
       $gamePlayer.setDirection(s.p[2]);
       $gamePlayer.setTransparent(!!s.p[3]);
       $gamePlayer.center(s.p[0], s.p[1]);
+      $gameMap._scrollRest = 0;
+      if (s.camera) {
+        $gameMap._displayX = s.camera[0];
+        $gameMap._displayY = s.camera[1];
+        $gameMap._parallaxX = s.camera[2];
+        $gameMap._parallaxY = s.camera[3];
+        $gameMap._scrollRest = s.camera[4];
+        $gameMap._scrollDirection = s.camera[5];
+        $gameMap._scrollSpeed = s.camera[6];
+      }
 
       var gs = $gameScreen;
       gs.clearPictures();
@@ -2395,7 +2464,8 @@
                 });
                 return;
               }
-              try { it.update(); } catch (e) {}
+              S.genPre = it;
+              try { it.update(); } catch (e) {} finally { S.genPre = null; }
               if (!mapSceneReady($gameMap.mapId())) return setTimeout(step, 16);
               if (it.isRunning() && Date.now() - t0 < 4000) return setTimeout(step, 16);
               trace('gen:pre@' + u[0] + 'e' + u[1] + 'p' + u[2]);
@@ -2442,6 +2512,7 @@
               screen.updateFadeIn();
             }
             placeByLanding(node);
+            settleGenerationVisuals();
             beginUnitRun();
           };
           runPre(function () {
@@ -2516,6 +2587,7 @@
           S.phase = 'idle';
           S.genMode = false;
           trace('unit:' + (why || 'end') + ':' + ($gameMap ? $gameMap.mapId() : -1));
+          if (why === 'end') settleGenerationVisuals();
           var screen = $gameScreen;
           var fadeFrames = Math.max(screen._fadeInDuration, screen._fadeOutDuration);
           // 页已执行完且画面收起时，走完普通淡入淡出的剩余帧即可取快照。
