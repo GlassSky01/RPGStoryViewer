@@ -33,6 +33,17 @@
   button.on{background:#1d3d66;border-color:var(--accent)}
   button:disabled{opacity:.45;cursor:default}
   button.danger{border-color:#a04b4b;color:#f2a0a0;background:#241618}
+  .edge-tools{position:relative;display:inline-block}
+  #edge-settings{position:absolute;top:calc(100% + 8px);right:0;width:min(340px,calc(100vw - 28px));
+                 max-height:calc(100dvh - 64px);overflow:auto;padding:12px;background:var(--panel);
+                 border:1px solid var(--line);border-radius:9px;box-shadow:0 8px 22px #0008}
+  #edge-settings table{width:100%;border-collapse:collapse;text-align:left}
+  #edge-settings th,#edge-settings td{padding:4px 3px;font-weight:400;white-space:nowrap}
+  #edge-settings thead{color:var(--dim);font-size:12px}
+  #edge-settings select,#edge-settings input[type=color]{height:26px;background:var(--panel2);
+                        border:1px solid var(--line);border-radius:5px;color:var(--fg)}
+  #edge-settings input[type=color]{width:32px;padding:1px;cursor:pointer;vertical-align:middle}
+  .edge-setting-actions{text-align:right;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 
   #bar{display:none;align-items:center;gap:10px;padding:6px 14px;font-size:11.5px;
        color:var(--dim);border-bottom:1px solid var(--line);background:#12151b;flex:none}
@@ -42,16 +53,17 @@
   #bar .tag.bad{border-color:#5b432f;color:var(--warn)}
 
   main{flex:1;display:flex;min-height:0}
-  #graphwrap{flex:1;position:relative;min-width:0;cursor:grab}
+  #graphwrap{flex:1;position:relative;min-width:0;overflow:hidden;cursor:grab;user-select:none}
   #graphwrap.drag{cursor:grabbing}
+  #graphwrap.selecting,#graphwrap.selecting .node{cursor:crosshair}
+  #graph-selection{position:absolute;z-index:1;border:1px solid var(--accent);
+                   background:#5b9cf82b;pointer-events:none}
   svg{width:100%;height:100%;display:block}
-  .edge{fill:none;stroke-width:1.6}
-  .edge.next{stroke:#3d4a63}
-  .edge.branch{stroke:#c08b3e}
-  .edge.switch{stroke:#3f8f7a}
-  .edge.page{stroke:#7a5bb5}
-  .edge.order{stroke:#333a4a;stroke-dasharray:4 5}
-  .edge.entry{stroke:#3a4459;stroke-dasharray:3 5}
+  #graph{position:relative}
+  #graph-edges{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform;pointer-events:none}
+  #root [data-outside],#root.overview .node text,#root.overview foreignObject{display:none}
+  #root.moving .edge{display:none}
+  .edge{fill:none}
   .edge.hl{stroke-width:2.6;filter:drop-shadow(0 0 4px currentColor)}
 
   .node{cursor:pointer}
@@ -65,10 +77,7 @@
   .node .cg{fill:#f2a154;font-size:9px}
   .node .nid{fill:#4f5a72;font-size:8.5px}
   .node.dim{opacity:.22}
-  /* 虚拟起点：只是标记，不可点、不可拖 */
-  .node.start{pointer-events:none}
-  .node.start rect{fill:#141821;stroke:#3a4152;stroke-dasharray:5 4}
-  .node.start text{fill:#7f8ea8}
+  .entry-marker{fill:none;stroke:#9aa9c0;stroke-width:1.7;pointer-events:none}
   /* 合并卡里的位置下拉 */
   .gsel{width:100%;height:20px;font-size:11px;background:#1d222c;color:#c8d2e4;
         border:1px solid #2f3a4f;border-radius:5px;outline:none;padding:0 4px;cursor:pointer}
@@ -177,6 +186,18 @@
     <button id="f-all" class="on">全部</button>
     <button id="f-scene">有图</button>
     <button id="f-branch">分支点</button>
+    <div class="edge-tools">
+      <button id="edges-toggle" type="button" aria-controls="edge-settings" aria-expanded="false" disabled>连线管理</button>
+      <section id="edge-settings" aria-label="连线管理" hidden>
+        <table aria-label="各类连线的显示样式">
+          <thead><tr><th scope="col">连线</th><th scope="col">颜色</th><th scope="col">线宽</th><th scope="col">线型</th></tr></thead>
+          <tbody id="edge-style-rows"></tbody>
+        </table>
+        <div class="edge-setting-actions">
+          <button id="edge-reset" type="button">恢复默认</button>
+        </div>
+      </section>
+    </div>
     <button id="fit">适应窗口</button>
     <button id="resetpos" title="把拖动过的节点位置清掉，回到自动布局">重置布局</button>
     <button id="closegraph" title="关掉当前剧情图，回到首页">关闭剧情图</button>
@@ -189,7 +210,7 @@
 </div>
 
 <main>
-  <div id="graphwrap"><svg id="graph"><g id="root"></g></svg></div>
+  <div id="graphwrap"><canvas id="graph-edges" aria-hidden="true" hidden></canvas><svg id="graph"><g id="root"></g></svg><div id="graph-selection" aria-hidden="true" hidden></div></div>
   <aside id="panel" class="hide">
     <div class="phead">
       <div class="t" id="ptitle">没有选中节点</div>
@@ -230,6 +251,6 @@
 <div id="bgveil"></div>
 <div id="bgcap"></div>
 
-<script src="/app.js?v=12"></script>
+<script src="/app.js?v=19"></script>
 </body>
 </html>

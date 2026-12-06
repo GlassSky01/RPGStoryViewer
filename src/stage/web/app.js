@@ -5,6 +5,23 @@
   var YGAP = 108;
   var NW = 158;
   var NH = 52;
+  var ENTRY_MARKER_OFFSET = 10;
+  var ENTRY_MARKER_RADIUS = 5;
+  var LAYOUT_VERSION = 2;
+  var COMPONENT_GAP = 2;
+  var DRAG_THRESHOLD = 4;
+  var EDGE_TYPES = {
+    switch: { name: '主开关条件', color: '#3f8f7a' },
+    switchOr: { name: '其他OR开关条件', color: '#3f8f7a' },
+    page: { name: '事件页', color: '#7a5bb5' },
+    branch: { name: '选项分支', color: '#c08b3e' },
+    next: { name: '剧情顺序', color: '#3d4a63' },
+    order: { name: '辅助顺序', color: '#333a4a', pattern: 'dash' },
+  };
+  var EDGE_PATTERNS = { solid: [], dash: [4, 5], dot: [1, 4] };
+  var EDGE_WIDTHS = [1, 1.6, 2, 3, 4];
+  var EDGE_SETTINGS_KEY = 'stage.edge-settings';
+  var edgeSettings = readEdgeSettings();
 
   var state = {
     graph: null,
@@ -12,6 +29,7 @@
     byId: {},
     edges: [],
     sel: null,
+    selectedCards: new Set(),
     filter: 'all',
     query: '',
     view: { x: 0, y: 0, k: 1 },
@@ -23,8 +41,20 @@
   };
 
   var $ = function (s) { return document.querySelector(s); };
-  var svg = $('#graph');
   var root = $('#root');
+  var edgeLayer = el('g');
+  var graphwrap = $('#graphwrap');
+  var selectionBox = $('#graph-selection');
+  var edgeCanvas = $('#graph-edges');
+  var edgeContext = edgeCanvas.getContext('2d');
+  var graphCards = [];
+  var graphEdges = [];
+  var edgeRaster = null;
+  var viewFrame = null;
+  var graphMoving = false;
+  var graphMotionTimer = null;
+  var minViewScale = 0.08;
+  var suppressCardClick = false;
   var desktop = window.stageApp || null;   // Electron 注入；纯浏览器里为 null
   if (desktop) $('#ehint').textContent = '点击箭头选择文件夹，也可以拖入游戏文件夹或 Game.exe';
 
@@ -34,7 +64,10 @@
       .then(function (r) { return r.json(); })
       .then(function (g) {
         state.graph = g;
-        state.nodes = g.nodes || [];
+        state.selectedCards.clear();
+        state.nodes = (g.nodes || []).filter(function (n) {
+          return n.kind !== 'start' && !(n.source || {}).virtual;
+        });
         state.edges = g.edges || [];
         state.byId = {};
         state.nodes.forEach(function (n) { state.byId[n.id] = n; });
@@ -51,14 +84,22 @@
             state.groups[n.id] = { ids: n.group.slice(), sel: n.group[0] };
           }
         });
+        state.cardEdges = [];
+        state.edges.forEach(function (e) {
+          if (e.kind === 'entry') return;
+          var from = state.byId[state.repOf[e.from] || e.from];
+          var to = state.byId[state.repOf[e.to] || e.to];
+          if (!from || !to || from.hidden || to.hidden || from.id === to.id) return;
+          state.cardEdges.push({ edge: e, from: from, to: to });
+        });
+        state.cardPositions = layoutCards();
+        state.orSelection = selectOrEdges();
+        state.cardEdges.forEach(function (link) {
+          link.styleKind = state.orSelection.get(link) === false ? 'switchOr' : link.edge.kind;
+        });
+        buildEdgeSettings();
         try { state.moved = JSON.parse(localStorage.getItem(posKey()) || '{}') || {}; }
         catch (e) { state.moved = {}; }
-        var playable = state.nodes.filter(function (n) { return n.kind !== 'start'; }).length;
-        var cards = state.vis.filter(function (n) { return n.kind !== 'start'; }).length;
-        $('#meta').textContent = state.nodes.length
-          ? (g.game.title || '') + ' · ' + playable + ' 个可播节点 · 图上 ' + cards +
-            ' 张卡 / ' + state.edges.length + ' 条边'
-          : '';
         render();
         restoreView();
         saveMoved();
@@ -66,6 +107,64 @@
   }
 
   // ------------------------------------------------------------ 坐标
+  function compareCardOrder(a, b) {
+    var sa = a.source || {}, sb = b.source || {};
+    return (sa.map || 0) - (sb.map || 0) || (sa.event || 0) - (sb.event || 0) ||
+      (sa.page || 0) - (sb.page || 0) || a.id.localeCompare(b.id);
+  }
+
+  function layoutCards() {
+    var ordered = state.vis.slice().sort(compareCardOrder);
+    var neighbors = new Map(ordered.map(function (n) { return [n, []]; }));
+    state.cardEdges.forEach(function (link) {
+      if (link.edge.weak || link.edge.kind === 'order') return;
+      neighbors.get(link.from).push(link.to);
+      neighbors.get(link.to).push(link.from);
+    });
+
+    var seen = new Set(), components = [], isolated = [];
+    ordered.forEach(function (n) {
+      if (seen.has(n)) return;
+      if (!neighbors.get(n).length) {
+        isolated.push(n);
+        return;
+      }
+      var cards = [n];
+      seen.add(n);
+      for (var i = 0; i < cards.length; i++) {
+        neighbors.get(cards[i]).forEach(function (other) {
+          if (seen.has(other)) return;
+          seen.add(other);
+          cards.push(other);
+        });
+      }
+      components.push(cards);
+    });
+    components.sort(function (a, b) {
+      return b.length - a.length || compareCardOrder(a[0], b[0]);
+    });
+
+    var positions = new Map(), nextX = 0;
+    components.forEach(function (cards) {
+      // 保留原来的分层和横向顺序，收掉属于其他组的空列。
+      var bottom = cards.reduce(function (depth, n) { return Math.min(depth, n.pos.depth); }, Infinity);
+      cards.sort(function (a, b) { return a.pos.x - b.pos.x; });
+      var x = nextX, previousX = cards[0].pos.x;
+      cards.forEach(function (n) {
+        x += Math.min(n.pos.x - previousX, 1);
+        positions.set(n.id, { x: x, depth: n.pos.depth - bottom });
+        previousX = n.pos.x;
+      });
+      nextX = x + COMPONENT_GAP;
+    });
+
+    var columns = Math.ceil(Math.sqrt(isolated.length));
+    isolated.forEach(function (n, i) {
+      positions.set(n.id, { x: nextX + i % columns, depth: Math.floor(i / columns) });
+    });
+    return positions;
+  }
+
   // 拖动过的节点用保存的偏移（重复节点跟着它的代表走）
   function movedOf(n) {
     if (!state.moved) return null;
@@ -74,37 +173,158 @@
 
   function sx(n) {
     var m = movedOf(n);
-    return n.pos.x * XGAP + (m ? m[0] : 0);
+    return state.cardPositions.get(n.rep || n.id).x * XGAP + (m ? m[0] : 0);
   }
 
   function sy(n) {
     var m = movedOf(n);
-    return -n.pos.depth * YGAP + (m ? m[1] : 0);
+    return -state.cardPositions.get(n.rep || n.id).depth * YGAP + (m ? m[1] : 0);
+  }
+
+  // ------------------------------------------------------------ 连线管理
+  function defaultEdgeStyle(kind) {
+    var type = EDGE_TYPES[kind] || {};
+    return { color: type.color || '#3d4a63', width: 1.6, pattern: type.pattern || 'solid' };
+  }
+
+  function readEdgeSettings() {
+    var saved = {};
+    try { saved = JSON.parse(localStorage.getItem(EDGE_SETTINGS_KEY)) || {}; } catch (e) {}
+    var savedTypes = saved.types || {};
+    var types = {};
+    Object.keys(EDGE_TYPES).forEach(function (kind) {
+      var style = defaultEdgeStyle(kind);
+      var custom = savedTypes[kind] || (kind === 'switchOr' && savedTypes.switch) || {};
+      if (typeof custom.color === 'string' && /^#[0-9a-f]{6}$/i.test(custom.color)) style.color = custom.color;
+      if (EDGE_WIDTHS.includes(custom.width)) style.width = custom.width;
+      if (Object.hasOwn(EDGE_PATTERNS, custom.pattern)) style.pattern = custom.pattern;
+      if (custom.pattern === 'hidden' || custom.visible === false ||
+          (kind === 'switchOr' && !savedTypes.switchOr && saved.shallowOr === true)) style.pattern = 'hidden';
+      types[kind] = style;
+    });
+    return { types: types };
+  }
+
+  function setEdgePanel(open) {
+    $('#edge-settings').hidden = !open;
+    $('#edges-toggle').setAttribute('aria-expanded', open);
+  }
+
+  function saveEdgeSettings() {
+    try { localStorage.setItem(EDGE_SETTINGS_KEY, JSON.stringify(edgeSettings)); } catch (e) {}
+    renderEdges();
+  }
+
+  function buildEdgeSettings() {
+    var kinds = new Set(state.cardEdges.map(function (link) { return link.styleKind; }));
+    var rows = $('#edge-style-rows');
+    rows.replaceChildren();
+    Object.keys(EDGE_TYPES).forEach(function (kind) {
+      if (!kinds.has(kind)) return;
+      var row = rows.insertRow();
+      row.dataset.kind = kind;
+      var name = EDGE_TYPES[kind].name;
+      var heading = document.createElement('th');
+      heading.scope = 'row';
+      heading.textContent = name;
+      row.appendChild(heading);
+
+      var style = edgeSettings.types[kind];
+      var color = document.createElement('input');
+      color.type = 'color';
+      color.value = style.color;
+      var width = document.createElement('select');
+      EDGE_WIDTHS.forEach(function (value) { width.add(new Option(value, value)); });
+      width.value = style.width;
+      var pattern = document.createElement('select');
+      pattern.add(new Option('实线', 'solid'));
+      pattern.add(new Option('虚线', 'dash'));
+      pattern.add(new Option('点线', 'dot'));
+      pattern.add(new Option('隐藏', 'hidden'));
+      pattern.value = style.pattern;
+
+      [[color, '颜色'], [width, '线宽'], [pattern, '线型']].forEach(function (item) {
+        item[0].setAttribute('aria-label', name + ' · ' + item[1]);
+        row.insertCell().appendChild(item[0]);
+      });
+      row.onchange = function () {
+        style.color = color.value;
+        style.width = Number(width.value);
+        style.pattern = pattern.value;
+        saveEdgeSettings();
+      };
+    });
+    $('#edges-toggle').disabled = !rows.rows.length;
+    if (!rows.rows.length) setEdgePanel(false);
+  }
+
+  $('#edges-toggle').onclick = function () { setEdgePanel($('#edge-settings').hidden); };
+  $('#edge-reset').onclick = function () {
+    try { localStorage.removeItem(EDGE_SETTINGS_KEY); } catch (e) {}
+    edgeSettings = { types: {} };
+    Object.keys(EDGE_TYPES).forEach(function (kind) { edgeSettings.types[kind] = defaultEdgeStyle(kind); });
+    buildEdgeSettings();
+    renderEdges();
+  };
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && !$('#edge-settings').hidden) {
+      setEdgePanel(false);
+      $('#edges-toggle').focus();
+    }
+  });
+
+  function selectOrEdges() {
+    var shallowest = new Map(), selection = new Map();
+    state.cardEdges.forEach(function (link) {
+      var match = link.edge.kind === 'switch' && !link.edge.weak && /开关(\d+)/.exec(link.edge.label || '');
+      if (!match) return;
+      var key = link.to.id + ':' + match[1];
+      var prior = shallowest.get(key);
+      if (!prior) {
+        shallowest.set(key, link);
+        return;
+      }
+      var depthDiff = link.from.pos.depth - prior.from.pos.depth;
+      if (depthDiff < 0 || (depthDiff === 0 && compareCardOrder(link.from, prior.from) < 0)) {
+        selection.set(prior, false);
+        selection.set(link, true);
+        shallowest.set(key, link);
+      } else {
+        selection.set(link, false);
+        selection.set(prior, true);
+      }
+    });
+    return selection;
   }
 
   // ------------------------------------------------------------ 渲染
-  function render() {
-    root.innerHTML = '';
-    var edgeLayer = el('g');
-    var nodeLayer = el('g');
-    root.appendChild(edgeLayer);
-    root.appendChild(nodeLayer);
-
+  function renderEdges() {
+    edgeLayer.replaceChildren();
+    graphEdges = [];
+    edgeRaster = null;
     state.edgeEls = {};
-    var seen = {};
-    state.edges.forEach(function (e) {
-      // 重复节点在图上合并到代表节点：边也按代表画，同一对之间只画一条
-      var a = state.byId[state.repOf[e.from] || e.from];
-      var b = state.byId[state.repOf[e.to] || e.to];
-      if (!a || !b || a.hidden || b.hidden || a.id === b.id) return;
-      var key = a.id + '>' + b.id;
-      if (seen[key]) return;
-      seen[key] = 1;
-      var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    var onlyShallow = edgeSettings.types.switchOr.pattern === 'hidden';
+    var pairs = new Map();
+    state.cardEdges.forEach(function (link) {
+      // 同一对卡片之间只画一条边。
+      var style = edgeSettings.types[link.styleKind];
+      if (style && style.pattern === 'hidden') return;
+      var key = link.from.id + '>' + link.to.id;
+      if (!pairs.has(key) || (onlyShallow && state.orSelection.get(link) === true)) pairs.set(key, link);
+    });
+    pairs.forEach(function (link) {
+      var e = link.edge, a = link.from, b = link.to;
+      var path = el('path');
+      var style = edgeSettings.types[link.styleKind] || defaultEdgeStyle(link.styleKind);
       path.setAttribute('class', 'edge ' + e.kind);
-      path.setAttribute('d', edgeD(a, b));
+      path.setAttribute('stroke', style.color);
+      path.setAttribute('stroke-width', style.width);
+      path.setAttribute('stroke-dasharray', EDGE_PATTERNS[style.pattern].join(' ') || 'none');
+      path.edgeStyle = style;
+      positionEdge(path, a, b);
       path.dataset.from = a.id;
       path.dataset.to = b.id;
+      path.dataset.edgeType = link.styleKind;
       if (e.label) {
         var t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
         t.textContent = e.label;
@@ -113,13 +333,37 @@
       (state.edgeEls[a.id] || (state.edgeEls[a.id] = [])).push(path);
       (state.edgeEls[b.id] || (state.edgeEls[b.id] = [])).push(path);
       edgeLayer.appendChild(path);
+      graphEdges.push(path);
+    });
+    $('#meta').textContent = state.nodes.length
+      ? (state.graph.game.title || '') + ' · ' + state.nodes.length + ' 个可播节点 · 图上 ' +
+        state.vis.length + ' 张卡 / ' + graphEdges.length + ' 条边'
+      : '';
+    scheduleGraphFrame();
+  }
+
+  function render() {
+    root.innerHTML = '';
+    graphCards = [];
+    clearTimeout(graphMotionTimer);
+    graphMoving = false;
+    minViewScale = 0.08;
+    var nodeLayer = el('g');
+    root.appendChild(edgeLayer);
+    root.appendChild(nodeLayer);
+    renderEdges();
+    var hasPredecessor = new Set();
+    state.cardEdges.forEach(function (link) {
+      if (!link.edge.weak && link.edge.kind !== 'order') hasPredecessor.add(link.to.id);
     });
 
     state.vis.forEach(function (n) {
       var g = el('g');
-      var isStart = n.kind === 'start';
-      g.setAttribute('class', 'node ' + (isStart ? 'start' : n.kind === 'scene' ? 'scene' : 'talk'));
-      g.setAttribute('transform', 'translate(' + (sx(n) - NW / 2) + ',' + (sy(n) - nh(n) / 2) + ')');
+      var isEntry = !hasPredecessor.has(n.id);
+      g.setAttribute('class', 'node ' + (n.kind === 'scene' ? 'scene' : 'talk'));
+      g.classList.toggle('entry-node', isEntry);
+      g.classList.toggle('sel', state.selectedCards.has(n.id));
+      positionCard(g, n);
       g.dataset.id = n.id;
 
       var r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
@@ -127,6 +371,15 @@
       r.setAttribute('height', nh(n));
       r.setAttribute('rx', 9);
       g.appendChild(r);
+
+      if (isEntry) {
+        var marker = el('circle');
+        marker.setAttribute('class', 'entry-marker');
+        marker.setAttribute('cx', NW / 2);
+        marker.setAttribute('cy', nh(n) + ENTRY_MARKER_OFFSET);
+        marker.setAttribute('r', ENTRY_MARKER_RADIUS);
+        g.appendChild(marker);
+      }
 
       var t1 = document.createElementNS('http://www.w3.org/2000/svg', 'text');
       t1.setAttribute('x', 9);
@@ -152,14 +405,12 @@
       }
 
       // 节点 id（m3e35p4 这种）画在卡片右侧的空白里，方便对话里对号
-      if (!isStart) {
-        var tid = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        tid.setAttribute('x', NW + 7);
-        tid.setAttribute('y', nh(n) / 2 + 3);
-        tid.setAttribute('class', 'nid');
-        tid.textContent = n.id;
-        g.appendChild(tid);
-      }
+      var tid = el('text');
+      tid.setAttribute('x', NW + 7);
+      tid.setAttribute('y', nh(n) / 2 + 3);
+      tid.setAttribute('class', 'nid');
+      tid.textContent = n.id;
+      g.appendChild(tid);
 
       if (grp) {
         // 同内容的多个位置：卡下方下拉选具体哪一处
@@ -199,24 +450,24 @@
 
       var title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
       title.textContent = n.title + '\n' + (n.firstText || '') +
-        (grp ? '\n（同一场景 ' + grp.ids.length + ' 处，下拉选位置）' : '');
+        (grp ? '\n（同一场景 ' + grp.ids.length + ' 处，下拉选位置）' : '') +
+        (isEntry ? '\n独立入口（无前驱）' : '');
       g.appendChild(title);
 
-      if (!isStart) {
-        g.addEventListener('click', function (ev) {
-          ev.stopPropagation();
-          if (g.dataset.dragged === '1') { g.dataset.dragged = ''; return; }
-          select(grp ? grp.sel : n.id);
-        });
-        g.addEventListener('mousedown', function (ev) {
-          if (ev.button !== 0) return;
-          ev.stopPropagation();
-          startNodeDrag(n, ev, g);
-        });
-        nodeLayer.appendChild(g);
-      } else {
-        nodeLayer.appendChild(g);
-      }
+      g.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        if (ev.ctrlKey || suppressCardClick) return;
+        if (g.dataset.dragged === '1') { g.dataset.dragged = ''; return; }
+        select(grp ? grp.sel : n.id);
+      });
+      g.addEventListener('mousedown', function (ev) {
+        if (ev.button !== 0 || ev.ctrlKey) return;
+        ev.stopPropagation();
+        suppressCardClick = false;
+        startNodeDrag(n, ev, g);
+      });
+      nodeLayer.appendChild(g);
+      graphCards.push(g);
     });
   }
 
@@ -225,20 +476,33 @@
     return state.groups[n.id] ? NH + 26 : NH;
   }
 
-  // 边的路径：同列（x 对齐）直接直线，其余用原来那条 S 曲线
-  function edgeD(a, b) {
+  function positionCard(g, n) {
+    var left = sx(n) - NW / 2;
+    var height = nh(n);
+    var top = sy(n) - height / 2;
+    g.setAttribute('transform', 'translate(' + left + ',' + top + ')');
+    // 视口裁剪包含右侧节点 ID 和下方入口标记。
+    var marker = g.classList.contains('entry-node') ? ENTRY_MARKER_OFFSET + ENTRY_MARKER_RADIUS + 1 : 0;
+    g.graphBounds = [left, top, left + NW + 7 + n.id.length * 9, top + height + marker];
+  }
+
+  function positionEdge(path, a, b) {
     var x1 = sx(a), y1 = sy(a) - nh(a) / 2;
     var x2 = sx(b), y2 = sy(b) + nh(b) / 2;
-    if (Math.abs(x1 - x2) < 2) {
-      return 'M' + x1 + ',' + y1 + ' L' + x2 + ',' + y2;
-    }
-    var dy = Math.abs(y2 - y1) || 1;
-    return 'M' + x1 + ',' + y1 + ' C' + x1 + ',' + (y1 - dy * 0.55) + ' ' +
-      x2 + ',' + (y2 + dy * 0.55) + ' ' + x2 + ',' + y2;
+    var straight = Math.abs(x1 - x2) < 2;
+    var bend = straight ? 0 : (Math.abs(y2 - y1) || 1) * 0.55;
+    var start = 'M' + x1 + ',' + y1;
+    var end = x2 + ',' + y2;
+    path.setAttribute('d', straight ? start + ' L' + end :
+      start + ' C' + x1 + ',' + (y1 - bend) + ' ' + x2 + ',' + (y2 + bend) + ' ' + end);
+    path.canvasPath = null;
+    // 使用控制点包围盒，保留端点在屏幕外但穿过视口的连线。
+    path.graphBounds = [Math.min(x1, x2), Math.min(y1 - bend, y2),
+      Math.max(x1, x2), Math.max(y1, y2 + bend)];
   }
 
   // 拖动节点：位置存在 localStorage，按 gameId 分开
-  function posKey() { return 'stage.pos.' + (state.gameId || 'x'); }
+  function posKey() { return 'stage.pos.' + LAYOUT_VERSION + '.' + (state.gameId || 'x'); }
 
   function saveMoved() {
     try {
@@ -250,24 +514,39 @@
 
   function startNodeDrag(n, ev, g) {
     var startX = ev.clientX, startY = ev.clientY;
-    var base = (state.moved && state.moved[n.id]) || [0, 0];
+    var group = state.selectedCards.has(n.id) && state.selectedCards.size > 1;
+    var cards = group ? graphCards.filter(function (card) { return state.selectedCards.has(card.dataset.id); }) : [g];
+    var edges = new Set();
+    var positions = cards.map(function (card) {
+      var node = state.byId[card.dataset.id];
+      (state.edgeEls[node.id] || []).forEach(function (path) { edges.add(path); });
+      return { card: card, node: node, base: movedOf(node) || [0, 0] };
+    });
     var moved = false;
     function onMove(e2) {
-      var dx = (e2.clientX - startX) / (state.view.k || 1);
-      var dy = (e2.clientY - startY) / (state.view.k || 1);
-      if (!moved && Math.abs(dx) + Math.abs(dy) < 2) return;
+      var dx = e2.clientX - startX, dy = e2.clientY - startY;
+      if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) < DRAG_THRESHOLD) return;
       moved = true;
+      dx /= state.view.k;
+      dy /= state.view.k;
       state.moved = state.moved || {};
-      state.moved[n.id] = [base[0] + dx, base[1] + dy];
-      g.setAttribute('transform', 'translate(' + (sx(n) - NW / 2) + ',' + (sy(n) - nh(n) / 2) + ')');
-      (state.edgeEls[n.id] || []).forEach(function (p) {
-        var a = state.byId[p.dataset.from], b = state.byId[p.dataset.to];
-        if (a && b) p.setAttribute('d', edgeD(a, b));
+      positions.forEach(function (item) {
+        state.moved[item.node.id] = [item.base[0] + dx, item.base[1] + dy];
+        positionCard(item.card, item.node);
       });
+      edges.forEach(function (p) {
+        var a = state.byId[p.dataset.from], b = state.byId[p.dataset.to];
+        if (a && b) positionEdge(p, a, b);
+      });
+      edgeRaster = null;
+      markGraphMotion();
+      scheduleGraphFrame();
     }
-    function onUp() {
+    function onEnd(e) {
+      if (e.type === 'mouseup' && e.button !== 0) return;
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', onEnd);
+      window.removeEventListener('blur', onEnd);
       if (moved) {
         g.dataset.dragged = '1';
         saveMoved();
@@ -275,7 +554,8 @@
       }
     }
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', onEnd);
+    window.addEventListener('blur', onEnd);
   }
 
   function el(name) {
@@ -288,11 +568,108 @@
   }
 
   // ------------------------------------------------------------ 视图
-  function applyView() {
-    root.setAttribute(
-      'transform',
-      'translate(' + state.view.x + ',' + state.view.y + ') scale(' + state.view.k + ')'
-    );
+  function intersects(bounds, left, top, right, bottom) {
+    return bounds[2] >= left && bounds[0] <= right && bounds[3] >= top && bounds[1] <= bottom;
+  }
+
+  function renderEdgeRaster(width, height, view, margin, ratio) {
+    var rasterWidth = width + margin * 2;
+    var rasterHeight = height + margin * 2;
+    var w = Math.round(rasterWidth * ratio);
+    var h = Math.round(rasterHeight * ratio);
+    if (edgeCanvas.width !== w) edgeCanvas.width = w;
+    if (edgeCanvas.height !== h) edgeCanvas.height = h;
+    edgeCanvas.style.width = rasterWidth + 'px';
+    edgeCanvas.style.height = rasterHeight + 'px';
+    var x = view.x + margin;
+    var y = view.y + margin;
+    var left = -x / view.k;
+    var top = -y / view.k;
+    var right = (rasterWidth - x) / view.k;
+    var bottom = (rasterHeight - y) / view.k;
+    edgeContext.setTransform(1, 0, 0, 1, 0, 0);
+    edgeContext.clearRect(0, 0, w, h);
+    edgeContext.setTransform(view.k * ratio, 0, 0, view.k * ratio, x * ratio, y * ratio);
+    var strokes = new Map();
+    graphEdges.forEach(function (path) {
+      if (!intersects(path.graphBounds, left, top, right, bottom)) return;
+      var style = path.edgeStyle;
+      if (!path.canvasPath) path.canvasPath = new Path2D(path.getAttribute('d'));
+      var combined = strokes.get(style);
+      if (!combined) {
+        combined = new Path2D();
+        strokes.set(style, combined);
+      }
+      combined.addPath(path.canvasPath);
+    });
+    strokes.forEach(function (path, style) {
+      edgeContext.strokeStyle = style.color;
+      edgeContext.lineWidth = style.width;
+      edgeContext.setLineDash(EDGE_PATTERNS[style.pattern]);
+      edgeContext.stroke(path);
+    });
+  }
+
+  function drawMovingEdges(width, height, view) {
+    // 光栅包含视口外的一圈空间，平移或轻微缩放时可以复用已经绘制的线。
+    var margin = 192;
+    var ratio = Math.min(window.devicePixelRatio || 1, 2);
+    var scale = edgeRaster ? view.k / edgeRaster.k : 1;
+    var x = edgeRaster ? view.x - (edgeRaster.x + margin) * scale : 0;
+    var y = edgeRaster ? view.y - (edgeRaster.y + margin) * scale : 0;
+    if (!edgeRaster || edgeRaster.width !== width || edgeRaster.height !== height || edgeRaster.ratio !== ratio ||
+        scale < 0.8 || scale > 1.4 || x > 0 || y > 0 ||
+        x + (width + margin * 2) * scale < width || y + (height + margin * 2) * scale < height) {
+      renderEdgeRaster(width, height, view, margin, ratio);
+      edgeRaster = { x: view.x, y: view.y, k: view.k, width: width, height: height, ratio: ratio };
+      scale = 1;
+      x = y = -margin;
+    }
+    edgeCanvas.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + scale + ')';
+  }
+
+  function drawGraphFrame() {
+    viewFrame = null;
+    if (!graphCards.length) return;
+    var view = state.view;
+    var width = graphwrap.clientWidth;
+    var height = graphwrap.clientHeight;
+    var padding = 48;
+    var left = (-view.x - padding) / view.k;
+    var top = (-view.y - padding) / view.k;
+    var right = (width - view.x + padding) / view.k;
+    var bottom = (height - view.y + padding) / view.k;
+    var transform = 'translate(' + view.x + ',' + view.y + ') scale(' + view.k + ')';
+    if (root.getAttribute('transform') !== transform) root.setAttribute('transform', transform);
+    root.classList.toggle('overview', view.k < 0.3);
+    root.classList.toggle('moving', graphMoving);
+    edgeCanvas.hidden = !graphMoving;
+    function cull(element) {
+      element.toggleAttribute('data-outside', !intersects(element.graphBounds, left, top, right, bottom));
+    }
+    graphCards.forEach(cull);
+    graphEdges.forEach(cull);
+    if (graphMoving) drawMovingEdges(width, height, view);
+  }
+
+  function scheduleGraphFrame() {
+    if (viewFrame === null) viewFrame = requestAnimationFrame(drawGraphFrame);
+  }
+
+  function markGraphMotion() {
+    if (!edgeContext || typeof Path2D !== 'function') return;
+    graphMoving = true;
+    clearTimeout(graphMotionTimer);
+    graphMotionTimer = setTimeout(function () {
+      graphMoving = false;
+      scheduleGraphFrame();
+    }, 160);
+  }
+
+  function applyView(moving) {
+    minViewScale = Math.min(minViewScale, state.view.k);
+    if (moving) markGraphMotion();
+    scheduleGraphFrame();
     saveView();
   }
 
@@ -303,14 +680,15 @@
   function saveView() {
     clearTimeout(_viewTimer);
     _viewTimer = setTimeout(function () {
-      try { localStorage.setItem(viewKey(), JSON.stringify(state.view)); } catch (e) {}
+      var view = Object.assign({ layout: LAYOUT_VERSION }, state.view);
+      try { localStorage.setItem(viewKey(), JSON.stringify(view)); } catch (e) {}
       // 服务端也存一份：Electron 每次启动端口都不同，localStorage 是按 origin 分的，
       // 只靠本地存储，重启后位置就丢了。
       try {
         fetch('/api/view', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ view: state.view }),
+          body: JSON.stringify({ view: view }),
         });
       } catch (e) {}
     }, 400);
@@ -319,9 +697,13 @@
   function loadView() {
     try {
       var v = JSON.parse(localStorage.getItem(viewKey()) || 'null');
-      if (v && typeof v.k === 'number' && isFinite(v.k)) return v;
+      if (v && v.layout === LAYOUT_VERSION && validView(v)) return v;
     } catch (e) {}
     return null;
+  }
+
+  function validView(v) {
+    return v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.k) && v.k > 0;
   }
 
   // 有存档就恢复上次的缩放/位置，没有才适应窗口
@@ -338,7 +720,7 @@
       .then(function (r) { return r.json(); })
       .then(function (j) {
         var sv = j && j.view;
-        if (sv && typeof sv.k === 'number' && state.vis && state.vis.length) {
+        if (sv && sv.layout === LAYOUT_VERSION && validView(sv) && state.vis.length) {
           state.view = sv;
           applyView();
         }
@@ -349,6 +731,7 @@
   function fit() {
     if (!state.vis.length) {
       root.setAttribute('transform', 'translate(0,0) scale(1)');
+      edgeCanvas.hidden = true;
       return;
     }
     var xs = state.vis.map(sx), ys = state.vis.map(sy);
@@ -372,34 +755,110 @@
   // 拖拽 / 缩放
   (function () {
     var drag = null;
-    var wrap = $('#graphwrap');
+    var wrap = graphwrap;
     wrap.addEventListener('mousedown', function (e) {
-      drag = { x: e.clientX, y: e.clientY, vx: state.view.x, vy: state.view.y };
+      if (e.button !== 0) return;
+      if (e.ctrlKey) {
+        e.preventDefault();
+        var card = e.target.closest('.node');
+        drag = { x: e.clientX, y: e.clientY, selection: new Set(state.selectedCards),
+          cardId: card && card.dataset.id, boxed: false };
+        wrap.classList.add('selecting');
+        return;
+      }
+      drag = { x: e.clientX, y: e.clientY, vx: state.view.x, vy: state.view.y, panned: false };
       wrap.classList.add('drag');
     });
+
+    function updateBox(e) {
+      if (!drag.boxed && !dragThresholdReached(e)) return;
+      drag.boxed = true;
+      var r = wrap.getBoundingClientRect();
+      var fromX = drag.x - r.left, fromY = drag.y - r.top;
+      var toX = Math.max(0, Math.min(wrap.clientWidth, e.clientX - r.left));
+      var toY = Math.max(0, Math.min(wrap.clientHeight, e.clientY - r.top));
+      var left = Math.min(fromX, toX), top = Math.min(fromY, toY);
+      var right = Math.max(fromX, toX), bottom = Math.max(fromY, toY);
+      selectionBox.style.left = left + 'px';
+      selectionBox.style.top = top + 'px';
+      selectionBox.style.width = (right - left) + 'px';
+      selectionBox.style.height = (bottom - top) + 'px';
+      selectionBox.hidden = false;
+
+      var view = state.view;
+      var selected = new Set(drag.selection);
+      var x1 = (left - view.x) / view.k, y1 = (top - view.y) / view.k;
+      var x2 = (right - view.x) / view.k, y2 = (bottom - view.y) / view.k;
+      graphCards.forEach(function (g) {
+        var id = g.dataset.id;
+        var x = g.graphBounds[0], y = g.graphBounds[1];
+        if (intersects([x, y, x + NW, y + nh(state.byId[id])], x1, y1, x2, y2)) selected.add(id);
+      });
+      setSelectedCards(selected);
+    }
+
+    function dragThresholdReached(e) {
+      return Math.max(Math.abs(e.clientX - drag.x), Math.abs(e.clientY - drag.y)) >= DRAG_THRESHOLD;
+    }
+
     window.addEventListener('mousemove', function (e) {
       if (!drag) return;
+      if (drag.selection) {
+        updateBox(e);
+        return;
+      }
+      if (!drag.panned && !dragThresholdReached(e)) return;
+      drag.panned = true;
       state.view.x = drag.vx + (e.clientX - drag.x);
       state.view.y = drag.vy + (e.clientY - drag.y);
-      applyView();
+      applyView(true);
     });
-    window.addEventListener('mouseup', function () {
+    function endDrag() {
       drag = null;
-      wrap.classList.remove('drag');
+      wrap.classList.remove('drag', 'selecting');
+      selectionBox.hidden = true;
+    }
+
+    window.addEventListener('mouseup', function (e) {
+      if (!drag || e.button !== 0) return;
+      if (drag.selection) {
+        updateBox(e);
+        if (!drag.boxed && drag.cardId) {
+          if (!drag.selection.delete(drag.cardId)) drag.selection.add(drag.cardId);
+          setSelectedCards(drag.selection);
+        }
+        // 鼠标释放后浏览器仍会派发 click，避免打开刚多选的节点。
+        suppressCardClick = true;
+        setTimeout(function () { suppressCardClick = false; }, 0);
+      } else if (!drag.panned && !dragThresholdReached(e) && !e.ctrlKey &&
+                 wrap.contains(e.target) && !e.target.closest('.node')) {
+        setSelectedCards(new Set());
+      }
+      endDrag();
+    });
+    window.addEventListener('blur', function () {
+      if (drag && drag.selection) setSelectedCards(drag.selection);
+      endDrag();
     });
     wrap.addEventListener('wheel', function (e) {
       e.preventDefault();
       var r = wrap.getBoundingClientRect();
       var mx = e.clientX - r.left, my = e.clientY - r.top;
-      var k2 = Math.max(0.08, Math.min(3, state.view.k * (e.deltaY < 0 ? 1.12 : 0.89)));
+      var k2 = Math.max(minViewScale, Math.min(3, state.view.k * (e.deltaY < 0 ? 1.12 : 0.89)));
       state.view.x = mx - (mx - state.view.x) * (k2 / state.view.k);
       state.view.y = my - (my - state.view.y) * (k2 / state.view.k);
       state.view.k = k2;
-      applyView();
+      applyView(true);
     }, { passive: false });
   })();
+  new ResizeObserver(scheduleGraphFrame).observe(graphwrap);
 
   // ------------------------------------------------------------ 选择
+  function setSelectedCards(cards) {
+    state.selectedCards = cards;
+    graphCards.forEach(function (g) { g.classList.toggle('sel', cards.has(g.dataset.id)); });
+  }
+
   // id 可以是「合并卡里选中的那一处」（hidden 节点）：面板/回放用它，
   // 高亮和镜头落到它的代表卡上。
   function select(id) {
@@ -417,9 +876,7 @@
     state.sel = id;
     ensurePlayer();
     $('#pl').style.display = 'none';
-    document.querySelectorAll('.node').forEach(function (g) {
-      g.classList.toggle('sel', g.dataset.id === repId);
-    });
+    setSelectedCards(new Set([repId]));
 
     $('#panel').classList.remove('hide');
     fitPlayer();
@@ -640,7 +1097,7 @@
   };
   $('#close').onclick = function () {
     $('#panel').classList.add('hide');
-    document.querySelectorAll('.node.sel').forEach(function (g) { g.classList.remove('sel'); });
+    setSelectedCards(new Set());
     state.sel = null;
   };
 
