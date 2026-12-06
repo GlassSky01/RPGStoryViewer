@@ -793,7 +793,10 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/driver.js":
                 return self._file(DRIVER_JS, "application/javascript; charset=utf-8")
             if path == "/data/graph.json":
-                return self._json(State.graph or {"nodes": [], "edges": [], "game": {}})
+                from .graph import display_layout
+
+                graph = State.graph or {"nodes": [], "edges": [], "game": {}}
+                return self._json({**graph, **display_layout(graph)})
             if path == "/api/ping":
                 return self._json({"ok": True, "app": APP_NAME, "version": APP_VERSION})
             if path == "/api/state":

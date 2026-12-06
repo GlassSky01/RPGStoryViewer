@@ -759,24 +759,80 @@ def _longest_path(cadj: dict[int, list[int]]) -> dict[int, int]:
     return depth
 
 
-def _ranks(graph: Graph) -> dict[str, int]:
-    """构图阶段的最长路深度，只用来决定「谁当主父」，不参与最终布局。"""
-    ids = [n.id for n in graph.nodes]
-    adj: dict[str, list[str]] = {i: [] for i in ids}
-    for e in graph.edges:
-        a, b = e.get("from"), e.get("to")
-        if a in adj and b in adj:
-            adj[a].append(b)
-    comps = _scc(ids, adj)
+def _directed_depths(adj: dict[str, list[str]]) -> dict[str, int]:
+    """将强连通分量放在同一层，再按分量之间的有向边分层。"""
+    comps = _scc(list(adj), adj)
     cid: dict[str, int] = {nid: c for c, members in enumerate(comps) for nid in members}
     cadj: dict[int, list[int]] = {c: [] for c in range(len(comps))}
-    for a in ids:
-        for b in adj[a]:
+    for a, outs in adj.items():
+        for b in outs:
             ca, cb = cid[a], cid[b]
             if ca != cb and cb not in cadj[ca]:
                 cadj[ca].append(cb)
     cdepth = _longest_path(cadj)
-    return {nid: cdepth[cid[nid]] for nid in ids}
+    return {nid: cdepth[c] for nid, c in cid.items()}
+
+
+def _ranks(graph: Graph) -> dict[str, int]:
+    """构图阶段用于选择主父的深度。"""
+    adj: dict[str, list[str]] = {n.id: [] for n in graph.nodes}
+    for e in graph.edges:
+        a, b = e.get("from"), e.get("to")
+        if a in adj and b in adj:
+            adj[a].append(b)
+    return _directed_depths(adj)
+
+
+def display_layout(graph: dict) -> dict:
+    """先判定同一开关的主来源，再用保留的连线计算自动布局层级。"""
+    nodes = graph.get("nodes", [])
+    visible = {
+        n["id"]: n for n in nodes
+        if not n.get("hidden") and n.get("kind") != "start" and not (n.get("source") or {}).get("virtual")
+    }
+    reps = {n["id"]: n.get("rep") or n["id"] for n in nodes}
+    adj: dict[str, list[str]] = {nid: [] for nid in visible}
+    links: list[tuple[int, str, str]] = []
+    switches: dict[tuple[str, str], dict[str, list[int]]] = {}
+    for index, edge in enumerate(graph.get("edges", [])):
+        kind = edge.get("kind")
+        if kind in ("entry", "order") or (edge.get("weak") and kind not in ("page", "switch")):
+            continue
+        a, b = reps.get(edge.get("from")), reps.get(edge.get("to"))
+        if a not in adj or b not in adj or a == b:
+            continue
+        adj[a].append(b)
+        links.append((index, a, b))
+        if kind == "switch" and not edge.get("weak"):
+            match = re.search(r"开关(\d+)", edge.get("label") or "")
+            if match:
+                sources = switches.setdefault((b, match[1]), {})
+                sources.setdefault(a, []).append(index)
+
+    # 沿用完整关系的深度选择主 OR，避免删去备选关系后反复重判主来源。
+    reference_depth = _directed_depths(adj)
+
+    def source_key(nid: str) -> tuple:
+        source = visible[nid].get("source") or {}
+        return (reference_depth[nid], source.get("map") or 0, source.get("event") or 0,
+                source.get("page") or 0, nid)
+
+    roles = {}
+    for sources in switches.values():
+        if len(sources) < 2:
+            continue
+        primary = min(sources, key=source_key)
+        for nid, indexes in sources.items():
+            for index in indexes:
+                roles[index] = "main" if nid == primary else "other"
+
+    if not roles:
+        return {"displayDepth": reference_depth, "orEdgeRoles": roles}
+    layout_adj: dict[str, list[str]] = {nid: [] for nid in visible}
+    for index, a, b in links:
+        if roles.get(index) != "other":
+            layout_adj[a].append(b)
+    return {"displayDepth": _directed_depths(layout_adj), "orEdgeRoles": roles}
 
 
 def _node_key(n: Node) -> tuple:
