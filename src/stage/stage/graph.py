@@ -633,20 +633,27 @@ def _build_switch_edges(graph: Graph, unit_info) -> None:
                 chain.pop()
         return out
 
-    def add_edge(src_node: Node, target: Node, sw: int, hops: int) -> None:
+    def add_edge(src_node: Node, target: Node, sw: int, hops: int, chain: list[str]) -> None:
         if src_node is target:
             return
         if _reaches(graph, target.id, src_node.id):
             return
-        for e in graph.edges:
-            if e["from"] == src_node.id and e["to"] == target.id:
-                return
-        graph.edges.append({
+        if any(e["from"] == src_node.id and e["to"] == target.id for e in graph.edges):
+            return
+        edge = {
             "from": src_node.id,
             "to": target.id,
             "kind": "switch",
             "label": f"开关{sw}开启" + (f"（经 {hops} 跳无台词页）" if hops else ""),
-        })
+        }
+        units = []
+        for unit in reversed(chain):
+            match = re.fullmatch(r"m(\d+)e(\d+)p(\d+)", unit)
+            if match:
+                units.append(list(map(int, match.groups())))
+        if units:
+            edge["pre"] = units
+        graph.edges.append(edge)
 
     for unit_key, ctx, _lines, _on, _cmds in unit_info:
         target = by_unit.get(unit_key)
@@ -657,17 +664,7 @@ def _build_switch_edges(graph: Graph, unit_info) -> None:
                 src_node = by_unit.get(src_unit)
                 if src_node is None:
                     continue
-                add_edge(src_node, target, sw, hops)
-                # 途经的无台词页：生成状态时要在本页之前先跑一遍，
-                # 否则 CE 里的 205 移动路线不会执行，NPC 站错位置。
-                if chain and not target.source.get("pre"):
-                    units = []
-                    for u in reversed(chain):          # 根头的先跑
-                        m = re.fullmatch(r"m(\d+)e(\d+)p(\d+)", u)
-                        if m:
-                            units.append([int(m.group(1)), int(m.group(2)), int(m.group(3))])
-                    if units:
-                        target.source["pre"] = units
+                add_edge(src_node, target, sw, hops, chain)
 
 
 def _build_page_edges(graph: Graph) -> None:
@@ -1011,6 +1008,19 @@ def _iter_units(game: GameData):
             continue
         ce = game.common_events[ce_id]
         cmds = ce.get("list") or []
+        needs_map = False
+        pictures = set()
+        for command in _common_commands(game, ce_id, set()):
+            code = command.get("code")
+            params = command.get("parameters") or []
+            if code == 231 and len(params) > 1 and isinstance(params[1], str) and params[1]:
+                pictures.add(params[1])
+            if (code in (123, 201, 202, 203, 204, 205, 206, 211, 212, 213, 214, 282, 283, 284, 285, 355, 356, 357)
+                    or (code == 111 and params and params[0] in (2, 6, 12))
+                    or (code == 122 and len(params) >= 5
+                        and (params[3] == 4 or (params[3] == 3 and params[4] in (5, 7))))):
+                # 脚本和插件也可能读取地图，缺少来源时不在空地图上执行。
+                needs_map = True
         yield (
             {
                 "map": 0,
@@ -1019,11 +1029,26 @@ def _iter_units(game: GameData):
                 "eventName": (ce.get("name") or "").strip(),
                 "page": 0,
                 "unit": "common",
+                "commonId": ce_id,
+                "needsMap": needs_map,
+                "commonPictures": sorted(pictures),
                 "conditions": {},
             },
             cmds,
             None,
         )
+
+
+def _common_commands(game: GameData, ce_id: int, seen: set[int]):
+    if ce_id in seen:
+        return
+    seen.add(ce_id)
+    event = game.common_events.get(ce_id) or {}
+    for command in event.get("list") or []:
+        yield command
+        params = command.get("parameters") or []
+        if command.get("code") == 117 and params and isinstance(params[0], int):
+            yield from _common_commands(game, params[0], seen)
 
 
 def _called_common_events(game: GameData) -> set[int]:
@@ -1075,6 +1100,61 @@ def _switches_turned_on(cmds: list[dict]) -> set[int]:
     return out
 
 
+def _fix_transfer_routes(graph: Graph, unit_info) -> None:
+    """识别同一个开关触发、靠页末传送依次播放的自动事件。"""
+    units = {key: (ctx, cmds) for key, ctx, _, _, cmds in unit_info}
+    by_id = {n.id: n for n in graph.nodes}
+    exits: dict[str, list] = {}
+    for node in graph.nodes:
+        ctx, cmds = units[node.unit]
+        map_id = ctx.get("map")
+        if map_id and any(
+            c["code"] == 201 and len(p := c.get("parameters", [])) >= 5
+            and p[4] and (p[0] == 1 or p[1] == map_id)
+            for c in cmds
+        ):
+            node.source["updatesTransferDirection"] = True
+        last = next((c for c in reversed(cmds) if c["code"]), None)
+        if last and last["code"] == 201 and last.get("indent", 0) == 0:
+            p = last.get("parameters", [])
+            if len(p) >= 6 and p[0] == 0 and p[1] != map_id:
+                exits[node.id] = p
+
+    arrivals: dict[str, dict[int, list[Node]]] = {}
+    for edge in graph.edges:
+        if edge["kind"] != "switch" or edge.get("pre") or edge["from"] not in exits:
+            continue
+        node = by_id[edge["to"]]
+        src = node.source
+        cond = src.get("conditions", {})
+        if src.get("trigger") == 3 and src.get("needs") and not any(
+            cond.get(key) for key in ("selfSwitchValid", "variableValid", "itemValid", "actorValid")
+        ):
+            arrivals.setdefault(edge["from"], {}).setdefault(src["map"], []).append(node)
+
+    routes: dict[str, dict[str, list]] = {}
+    for origin, by_map in arrivals.items():
+        first = by_map.get(exits[origin][1], [])
+        if len(first) != 1 or first[0].id not in exits:
+            continue
+        sender = first[0]
+        transfer = exits[sender.id]
+        targets = by_map.get(transfer[1], [])
+        if len(targets) != 1:
+            continue
+        target = targets[0]
+        if target.source["needs"] == sender.source["needs"] and target.source["land"] != "transfer":
+            routes.setdefault(target.id, {})[sender.id] = transfer
+
+    for target, candidates in routes.items():
+        if len(candidates) != 1:
+            continue
+        parent, (_, _, x, y, direction, _) = next(iter(candidates.items()))
+        by_id[target].source.update(
+            replayParent=parent, px=x, py=y, anchor=[x, y], land="transfer", dir=direction,
+        )
+
+
 def _fix_landing(graph: Graph, unit_info) -> None:
     """跨地图节点的落点：优先用「主父那一页里指向本图的那条 201」的目标格。
 
@@ -1089,6 +1169,9 @@ def _fix_landing(graph: Graph, unit_info) -> None:
         dst = by_unit.get(nid)
         src = by_unit.get(pid)
         if not dst or not src:
+            continue
+        # 传送只负责进图，手动触发的事件还需要走到各自的触发位置。
+        if (dst.source or {}).get("land") in ("touch", "touch-front", "front", "transfer"):
             continue
         dm = (dst.source or {}).get("map")
         sm = (src.source or {}).get("map")
@@ -1141,6 +1224,7 @@ def build(game_root: str) -> Graph:
     _merge_duplicates(graph)
     # 边改到代表节点、去重（6 个变体各连一条 → 合并后 1 条）
     _remap_edges(graph)
+    _fix_transfer_routes(graph, unit_info)
     # 没有前置的挂到虚拟起点（不再按事件号硬串「接着」）
     _add_start_node(graph)
     # 跨地图的落点改成「父页 201 的目标格」（走门，不是床上）

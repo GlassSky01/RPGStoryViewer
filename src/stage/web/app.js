@@ -1139,6 +1139,9 @@
       $('#pl').style.display = 'none';
       // 报 ready 的时候引擎已经停在某一句话上了，别把高亮打回第 0 行
       highlight(typeof d.line === 'number' ? d.line : 0);
+      if (d.missingPictures && d.missingPictures.length) {
+        toast('缺少图片：' + d.missingPictures.join('、'));
+      }
       return;
     }
     if (d.kind === 'miss') {
@@ -1172,7 +1175,7 @@
     }
     if (d.kind === 'error') {
       $('#pl').style.display = 'none';
-      $('#psub').textContent = '渲染失败：' + (d.error || '未知');
+      $('#psub').textContent = '无法预览：' + (d.error || '未知');
     }
   });
 
@@ -1743,6 +1746,11 @@
     if (w && w.stageSound) { try { w.stageSound(on); } catch (e) {} }
   }
 
+  function bgRender(on) {
+    var w = genWin();
+    if (w && w.stageRender) w.stageRender(on);
+  }
+
   function fitGen() {
     var slot = document.getElementById('gslot');
     var f = document.getElementById('gplayer');
@@ -1773,6 +1781,7 @@
     bg.mode = true;
     $('#bgbtn').classList.add('show');
     bgSound(false);          // 后台引擎一直静音
+    bgRender(bg.open);
     if (!bg.timer) bg.timer = setInterval(drainEngine, 2000);
   }
 
@@ -1797,7 +1806,10 @@
     b.textContent = bg.open ? '收起画面' : '后台画面';
     b.classList.toggle('on', bg.open);
     // 看着的时候放开声音，收起来就静音
-    if (bg.mode) bgSound(bg.open);
+    if (bg.mode) {
+      bgSound(bg.open);
+      bgRender(bg.open);
+    }
     bgCap();
     fitGen();
   }

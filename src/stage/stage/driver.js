@@ -154,6 +154,7 @@
         line: ln,
         total: S.lines.length,
         error: S.error,
+        missingPictures: kind === 'ready' && S.node ? S.node.missingPictures : undefined,
         title: S.node ? S.node.title : '',
         playing: S.playing,
         // 这一句是不是「引擎走不到、按剧本静态摆出来」的
@@ -204,22 +205,8 @@
       }
     } catch (e) {}
 
-    // loadDataFile 发请求前会把 window.$dataMap 置 null，
-    // 切换地图时旧场景还在更新，那一帧读 $dataMap.scrollType 就崩
-    if (window.DataManager && DataManager.loadDataFile) {
-      // MZ 不能留旧的：它的 `DataManager.isMapLoaded()` 就是 `!!$dataMap`，
-      // 留着旧地图会让 Scene_Map 立刻认为新图到货、拿旧数据建图层，
-      // `$gameMap.mapId()` 于是永远停在旧图（实测第二次跨图必超时）。
-      var keepMZ = typeof (window.SceneManager || {}).requestUpdate !== 'function';
-      var origLoad = DataManager.loadDataFile;
-      DataManager.loadDataFile = function (name, src) {
-        var keep = name === '$dataMap' ? window.$dataMap : undefined;
-        origLoad.call(this, name, src);
-        if (!keepMZ && name === '$dataMap' && window.$dataMap === null && keep) {
-          window.$dataMap = keep;
-        }
-      };
-      trace('patchLoadDataFile');
+    if (window.DataManager && typeof (window.SceneManager || {}).requestUpdate === 'function') {
+      patchMVMapLoading();
     }
 
     if (window.Graphics) {
@@ -230,6 +217,16 @@
       try {
         document.fonts.load('28px "GameFont"');
       } catch (e) {}
+    }
+    if (window.ImageManager && ImageManager.loadPicture) {
+      var loadPicture = ImageManager.loadPicture;
+      ImageManager.loadPicture = function (name) {
+        var missing = S.node && S.node.missingPictures;
+        if (missing && $gameMap && $gameMap.mapId() === 0 && missing.indexOf(name) >= 0) {
+          return loadPicture.call(this, '');
+        }
+        return loadPicture.apply(this, arguments);
+      };
     }
 
     // autorun / 并行事件会抢 $gameMap._interpreter（它们的头一条往往是 211 隐藏玩家），
@@ -274,8 +271,30 @@
       trace('patchGameEvent');
     }
 
+    // 空地图只运行预览指定的公共事件，禁止自动执行和并行公共事件抢占。
+    if (window.Game_Map && Game_Map.prototype.setupStartingEvent) {
+      var setupStartingEvent = Game_Map.prototype.setupStartingEvent;
+      Game_Map.prototype.setupStartingEvent = function () {
+        return this.mapId() !== 0 && setupStartingEvent.apply(this, arguments);
+      };
+    }
+    if (window.Game_CommonEvent && Game_CommonEvent.prototype.update) {
+      var updateCommonEvent = Game_CommonEvent.prototype.update;
+      Game_CommonEvent.prototype.update = function () {
+        if ($gameMap.mapId() !== 0) updateCommonEvent.apply(this, arguments);
+      };
+    }
+
     if (window.Scene_Map) {
       Scene_Map.prototype.updateDestination = function () {};
+      if (typeof (window.SceneManager || {}).requestUpdate === 'function') {
+        var terminateMap = Scene_Map.prototype.terminate;
+        Scene_Map.prototype.terminate = function () {
+          // 超时或切换目标时，当前地图可能还没创建图层和地图名窗口。
+          if (!this._spriteset || !this._mapNameWindow) return Scene_Base.prototype.terminate.call(this);
+          return terminateMap.apply(this, arguments);
+        };
+      }
     }
     if (window.Game_Player) {
       Game_Player.prototype.moveByInput = function () {};
@@ -400,6 +419,47 @@
     }
 
     patchInterpreter();
+  }
+
+  function patchMVMapLoading() {
+    var loadDataFile = DataManager.loadDataFile;
+    var isMapLoaded = DataManager.isMapLoaded;
+    var makeEmptyMap = DataManager.makeEmptyMap;
+    var latestRequest = 0;
+    var mapLoading = false;
+    DataManager.loadDataFile = function (name, src) {
+      if (name !== '$dataMap') return loadDataFile.apply(this, arguments);
+      // 旧场景仍可能读取 $dataMap。保留旧对象，但新场景必须等本次请求成功。
+      var request = ++latestRequest;
+      mapLoading = true;
+      var url = 'data/' + src;
+      var retry = this._mapLoader;
+      var xhr = new XMLHttpRequest();
+      var failed = function () {
+        if (request !== latestRequest) return;
+        if (retry) retry();
+        else DataManager._errorUrl = DataManager._errorUrl || url;
+      };
+      xhr.open('GET', url);
+      xhr.overrideMimeType('application/json');
+      xhr.onerror = failed;
+      xhr.onload = function () {
+        if (request !== latestRequest) return;
+        if (xhr.status >= 400) return failed();
+        window.$dataMap = JSON.parse(xhr.responseText);
+        DataManager.onLoad(window.$dataMap);
+        mapLoading = false;
+      };
+      xhr.send();
+    };
+    DataManager.isMapLoaded = function () {
+      return isMapLoaded.apply(this, arguments) && !mapLoading;
+    };
+    DataManager.makeEmptyMap = function () {
+      latestRequest++;
+      mapLoading = false;
+      return makeEmptyMap.apply(this, arguments);
+    };
   }
 
   // ---------------------------------------------------------------- 事件内重放补丁
@@ -640,7 +700,10 @@
         var driving = !!(S.active && it === S.active && S.active.isRunning && S.active.isRunning());
         if (driving && S.phase !== 'idle') {
           if (a[0] === $gameMap.mapId()) {
-            try { $gamePlayer.locate(a[1], a[2]); } catch (e) {}
+            try {
+              if (a[3]) this.setDirection(a[3]);
+              this.locate(a[1], a[2]);
+            } catch (e) {}
           }
           trace('skipTransfer:' + a[0]);
           return;
@@ -663,6 +726,7 @@
       if (sc0 && sc0._messageWindow) sc0._messageWindow.close();
     } catch (e) {}
     SceneManager._nextScene = new cls();
+    var wasStopped = SceneManager._stopped;
     SceneManager._stopped = false;
     // MZ 没有 SceneManager.requestUpdate（那是 MV 的），它的 changeScene() 每帧
     // 看 _nextScene/_scene 自己换场景，把 nextScene 摆好就够了。
@@ -670,7 +734,7 @@
     // （表现：Scene_Map 都建出来了，但没有 ready、没有解释器、画面黑）。
     try {
       if (typeof SceneManager.requestUpdate === 'function') {
-        SceneManager.requestUpdate();
+        if (wasStopped) SceneManager.requestUpdate();
       } else if (typeof SceneManager.changeScene === 'function') {
         // 直接推一把：changeScene 的门槛是「当前场景不忙」，而 MZ 的 isBusy() 只看
         // _fadeDuration。淡入淡出没跑完就会一直卡着（实测第二次跨图必超时），
@@ -697,7 +761,31 @@
     } catch (e) {}
   }
 
+  var previewLockedEvent = null;
+
+  function unlockPreviewEvent() {
+    if (!previewLockedEvent) return;
+    previewLockedEvent.unlock();
+    previewLockedEvent = null;
+  }
+
+  function lockPreviewEvent(node, prelockDirection) {
+    var src = (node && node.source) || {};
+    if (S.genMode || [0, 1, 2].indexOf(src.trigger) < 0 || $gameMap.mapId() !== src.map) return;
+    var event = $gameMap.event(src.event);
+    if (!event || event._erased) return;
+    // 原事件由 Game_Event.start 锁定，预览直接启动解释器，需要补上这一步。
+    var facing = event.direction();
+    event.lock();
+    previewLockedEvent = event;
+    if (prelockDirection !== undefined) {
+      event.setDirection(facing);
+      event._prelockDirection = prelockDirection;
+    }
+  }
+
   function stopReplay() {
+    unlockPreviewEvent();
     try {
       var it = $gameMap._interpreter;
       if (it && it._list) it._index = it._list.length;
@@ -882,7 +970,17 @@
   // 软件渲染下 15 秒不够（MV 里 15 秒一直够用）。放宽到 30 秒。
   var ENTER_TIMEOUT = 30000;
 
-  function enterMap(mapId, eventId, sx, sy, needs, cb, tok, fail, spot) {
+  function mapSceneReady(mapId) {
+    var scene = SceneManager._scene;
+    return scene instanceof Scene_Map && scene._mapLoaded && scene._spriteset &&
+      !SceneManager._nextScene && !$gamePlayer.isTransferring() &&
+      $gameMap.mapId() === mapId && DataManager.isMapLoaded() &&
+      (typeof SceneManager.isCurrentSceneStarted === 'function'
+        ? SceneManager.isCurrentSceneStarted()
+        : scene.isStarted());
+  }
+
+  function enterMap(mapId, eventId, sx, sy, needs, cb, tok, fail, spot, direction) {
     // 连点节点时，上一次进地图的回调不能覆盖这一次
     var stale = function () { return tok !== undefined && tok !== S.tok; };
     var broke = function (why) {
@@ -905,13 +1003,13 @@
     // 换场景，位置只从「精确坐标 / 节点锚点」取，不读 $dataMap.events。
     var isMZ = typeof SceneManager.requestUpdate !== 'function';
     var prev = window.$dataMap;
+    var exact = sx !== null && sx !== undefined;
 
     var enterScene = function () {
         if (stale()) return;
         trace('data:' + mapId);
         try {
           var ev = (window.$dataMap && $dataMap.events) ? $dataMap.events[eventId] : null;
-          var exact = sx !== null && sx !== undefined;
           // 没有精确坐标时优先用节点给的「大致位置」（事件格 / 事件正前方），
           // 拿不到才退回事件自己的坐标；下面 pickSpot 会把不可站的格子挪到最近能站处。
           var useSpot = !exact && spot && spot.length === 2;
@@ -925,21 +1023,16 @@
           try {
             if ($gamePlayer.clearTransferInfo) $gamePlayer.clearTransferInfo();
           } catch (e) {}
-          $gamePlayer.reserveTransfer(mapId, px, py, 2, 0);
+          if (mapId === 0) $gamePlayer.requestMapReload();
+          $gamePlayer.reserveTransfer(mapId, px, py, direction === undefined ? 2 : direction, 0);
           DataManager._mapLoaded = false;
           var prevScene = SceneManager._scene;
           gotoScene(Scene_Map);
 
           waitFor(
             function () {
-              var sc = SceneManager._scene;
               // 必须是换过来的新场景，旧 Scene_Map 的 _mapLoaded 还是 true
-              return (
-                sc && sc !== prevScene && sc.constructor.name === 'Scene_Map' &&
-                sc._mapLoaded && sc._spriteset &&
-                window.$dataMap && $dataMap.events &&
-                $gameMap.mapId() === mapId
-              );
+              return stale() || (SceneManager._scene !== prevScene && mapSceneReady(mapId));
             },
             function () {
               if (stale()) return;
@@ -959,12 +1052,16 @@
                     trace('spot:' + spot[0] + ',' + spot[1]);
                   }
                 }
-                $gamePlayer.setTransparent(false);
+                $gamePlayer.setTransparent(mapId === 0);
                 $gamePlayer.center($gamePlayer.x, $gamePlayer.y);
                 if ($gamePlayer.clearTransferInfo) $gamePlayer.clearTransferInfo();
               } catch (e) {}
               S.suppress = false;
-              setTimeout(function () { whenPreviewRuns(cb); }, 60);
+              setTimeout(function () {
+                whenPreviewRuns(function () {
+                  if (!stale()) cb();
+                });
+              }, 60);
             },
             ENTER_TIMEOUT,
             function () {
@@ -979,14 +1076,14 @@
         }
     };
 
-    if (isMZ) {
+    if (isMZ || exact) {
       enterScene();
       return;
     }
     DataManager.loadMapData(mapId);
     waitFor(
       function () {
-        return window.$dataMap && $dataMap && $dataMap.events && $dataMap !== prev;
+        return stale() || (DataManager.isMapLoaded() && $dataMap !== prev);
       },
       enterScene,
       ENTER_TIMEOUT,
@@ -1000,6 +1097,10 @@
 
   function pageListFor(node) {
     var src = node.source || {};
+    if (src.commonId) {
+      var ce = window.$dataCommonEvents && $dataCommonEvents[src.commonId];
+      return ce ? ce.list : null;
+    }
     if (!window.$dataMap || !$dataMap.events) return null;
     var ev = $dataMap.events[src.event];
     if (!ev || !ev.pages) return null;
@@ -1313,6 +1414,7 @@
 
     var it = new Game_Interpreter();
     it.setup(list, (node.source || {}).event || 0);
+    lockPreviewEvent(node);
     S.active = it;
     $gameMap._interpreter = it;
 
@@ -1396,6 +1498,7 @@
           notify('error');
           return;
         }
+        lockPreviewEvent(node);
         S.active = it;
         $gameMap._interpreter = it;
         watchEnd();
@@ -1429,7 +1532,8 @@
     // （我们 setup(3)，它随后把 mapId 拉回起始地图）。等它先落定。
     var settled = function () {
       try {
-        return window.$gameMap && $gameMap.mapId() > 0 && SceneManager._scene;
+        return window.$gameMap && SceneManager._scene &&
+          ($gameMap.mapId() > 0 || (node.state.m === 0 && mapSceneReady(0)));
       } catch (e) {
         return false;
       }
@@ -1476,6 +1580,8 @@
         d: d,                                // 解释器深度（0 = 事件页本身）
         b: JSON.parse(JSON.stringify(it._branch || {})),
         n: it._indent || 0,
+        prelockDirection: previewLockedEvent && previewLockedEvent._locked
+          ? previewLockedEvent._prelockDirection : undefined,
         st: snap(),
       });
       if (S.cache.length > 300) S.cache.shift();
@@ -1558,6 +1664,7 @@
       it._index = isEnd ? list.length : cp.i;
       it._branch = JSON.parse(JSON.stringify(cp.b || {}));
       it._indent = cp.n || 0;
+      if (!isEnd) lockPreviewEvent(S.node, cp.prelockDirection);
       S.active = it;
       $gameMap._interpreter = it;
       if (isEnd) {
@@ -1591,6 +1698,7 @@
       var it = S.active;
       if (S.paused || !it || S.phase !== 'node') return;
       if (!chainRunning(it)) {
+        unlockPreviewEvent();
         clearInterval(S.endTimer);
         S.endTimer = null;
         S.ff = false;
@@ -1679,6 +1787,7 @@
     ) {
       it._index++;
     }
+    lockPreviewEvent(node);
     S.active = it;
     $gameMap._interpreter = it;
     S.cur = null;
@@ -1733,7 +1842,8 @@
 
     try {
       var it = new Game_Interpreter();
-      it.setup(cmds, 0);
+      it.setup(cmds, (S.node.source || {}).event || 0);
+      lockPreviewEvent(S.node);
       $gameMap._interpreter = it;
     } catch (e) {
       S.error = 'interp: ' + e.message;
@@ -1837,7 +1947,8 @@
 
     // 点的就是当前这一句：只要重画高亮，别把已经显示着的对话清掉
     var tgt = posOf(i);
-    if (tgt && S.cur && S.staticLine === null && S.cur.d === tgt.d && S.cur.i === tgt.c) {
+    if (tgt && S.cur && !S.done && $gameMessage.hasText() &&
+        S.staticLine === null && S.cur.d === tgt.d && S.cur.i === tgt.c) {
       notify('line', i);
       return;
     }
@@ -1995,10 +2106,22 @@
             S.error = 'enter-' + why;
             notify('error');
             endGo();
-          }, src.anchor);
+          }, src.anchor, src.replayParent ? src.dir : undefined);
+        } else if (src.commonId && !src.needsMap) {
+          // 引擎的空地图保留原生消息窗、图片和淡入淡出，同时没有地图事件。
+          enterMap(0, 0, 0, 0, [], function () {
+            $gameScreen.clear();
+            node.state = snap();
+            start();
+          }, tok, function (why) {
+            S.loading = false;
+            S.error = 'enter-' + why;
+            notify('error');
+            endGo();
+          });
         } else {
           S.loading = false;
-          S.error = 'no-map';
+          S.error = src.needsMap ? '这个公共事件需要原游戏的地图环境' : 'no-map';
           notify('error');
           endGo();
         }
@@ -2054,7 +2177,21 @@
     };
   }
 
+  function snapshotSettling() {
+    var screen = $gameScreen;
+    if ($gameMap._needsRefresh || $gamePlayer.isTransferring() ||
+        screen._fadeInDuration || screen._fadeOutDuration || screen._toneDuration ||
+        screen._flashDuration || screen._shakeDuration || screen._weatherDuration) return true;
+    if (screen._pictures.some(function (picture) {
+      return picture && (picture._duration || picture._toneDuration);
+    })) return true;
+    return [$gamePlayer].concat($gameMap.events()).some(function (character) {
+      return character.isMoving() || character.isJumping() || character.isMoveRouteForcing();
+    });
+  }
+
   function applySnapshot(s, cb) {
+    unlockPreviewEvent();
     $gameSwitches._data = s.sw.slice();
     $gameVariables._data = s.va.slice();
     $gameSelfSwitches._data = JSON.parse(JSON.stringify(s.ss || {}));
@@ -2068,12 +2205,6 @@
     var paint = function () {
       trace('paint:start');
       var _tp = Date.now();
-      if ($gameMap.mapId() !== s.m) {
-        // 位置和场景没对上时不能干等，强行切一次再画
-        try {
-          $gameMap.setup(s.m);
-        } catch (e) {}
-      }
       var byId = {};
       $gameMap.events().forEach(function (e) { byId[e.eventId()] = e; });
       (s.ev || []).forEach(function (r) {
@@ -2177,60 +2308,18 @@
       trace('paint:end@' + (Date.now() - _tp) + 'ms');
     };
 
-    if ($gameMap.mapId() === s.m && $dataMap && $dataMap.events && SceneManager._scene) {
+    if (mapSceneReady(s.m)) {
       paint();
       return;
     }
 
-    // 以前这里只 setup(s.m) 不 loadMapData，靠「$dataMap 非空」就以为新地图到了，
-    // 结果 $gameMap 拿着旧地图的数据建事件，是 no-page / 错图 / 挂死的来源。
-    var prevData = window.$dataMap;
+    // 让引擎完成传送和图层初始化，再恢复快照。提前 setup 会使旧场景误判为就绪。
     trace('snapTo:' + s.m + '@cur' + ($gameMap ? $gameMap.mapId() : -1));
-    DataManager.loadMapData(s.m);
-    waitFor(
-      function () {
-        return window.$dataMap && $dataMap && $dataMap.events && $dataMap !== prevData;
-      },
-      function () {
-        trace('snapData:' + s.m);
-        try {
-          $gameMap.setup(s.m);
-          DataManager._mapLoaded = false;
-          gotoScene(Scene_Map);
-        } catch (e) {}
-        waitFor(
-          function () {
-            var sc = SceneManager._scene;
-            return (
-              sc && sc.constructor.name === 'Scene_Map' && sc._mapLoaded &&
-              $gameMap.mapId() === s.m && window.$dataMap && $dataMap.events
-            );
-          },
-          function () {
-            trace('snapPaint:' + s.m);
-            paint();
-          },
-          15000,
-          function () {
-            trace('snap-timeout2:' + s.m + '@' + ($gameMap ? $gameMap.mapId() : -1));
-            try {
-              if ($gameMap.mapId() !== s.m) {
-                $gameMap.setup(s.m);
-                gotoScene(Scene_Map);
-                setTimeout(function () { whenPreviewRuns(paint); }, 400);
-                return;
-              }
-            } catch (e) {}
-            paint();
-          }
-        );
-      },
-      15000,
-      function () {
-        trace('snap-timeout1:' + s.m);
-        if (cb) cb('snapshot-data');
-      }
-    );
+    stopReplay();
+    S.active = null;
+    enterMap(s.m, 0, s.p[0], s.p[1], [], paint, S.tok, function (why) {
+      if (cb) cb('snapshot-' + why);
+    });
   }
 
   // 生成一个节点的状态：从父快照出发 → 传送到位 → 跑前缀 → 到站拍照
@@ -2256,23 +2345,33 @@
           if (tok === S.tok) cb(err, st, S.trace.slice(-8).join('|'));
         };
 
-        // 生成时先跑「无台词的前置页」（`source.pre`）。这些是地图上的踩点格 →
+        // 生成时先跑父边上的无台词前置页。这些是地图上的踩点格 →
         // 公共事件，里面全是开关和移动路线：不跑的话 NPC 不会走到这一页该在的位置。
-        // 它们没有对话，跑完不会弹窗；有等待（移动路线）就让它走完，最多 4 秒。
+        // 按前置页所在地图执行；独立解释器发出的传送会由引擎正常处理。
         var runPre = function (fn) {
-          var units = (node.source || {}).pre || [];
-          if (!units.length) return fn();
+          var units = j.pre || [];
           var i = 0;
           var next = function () {
+            if (tok !== S.tok) return;
             if (i >= units.length) return fn();
             var u = units[i++];
+            if (u[0] && u[0] !== $gameMap.mapId()) {
+              enterMap(u[0], u[1], null, null, [], function () {
+                run(u);
+              }, tok, function (why) {
+                finish('pre-enter-' + why, null);
+              });
+              return;
+            }
+            run(u);
+          };
+          var run = function (u) {
+            if (tok !== S.tok) return;
             var list = null;
             try {
-              if (!u[0] || u[0] === $gameMap.mapId()) {
-                var ev = $dataMap.events[u[1]];
-                var pg = ev && ev.pages && ev.pages[u[2]];
-                list = pg && pg.list;
-              }
+              var ev = $dataMap.events[u[1]];
+              var pg = ev && ev.pages && ev.pages[u[2]];
+              list = pg && pg.list;
             } catch (e) {}
             if (!list) return next();
             var it = new Game_Interpreter();
@@ -2283,7 +2382,21 @@
             }
             var t0 = Date.now();
             var step = function () {
+              if (tok !== S.tok) return;
+              if (!mapSceneReady($gameMap.mapId())) {
+                var waitingSince = Date.now();
+                waitFor(function () {
+                  return tok !== S.tok || mapSceneReady($gameMap.mapId());
+                }, function () {
+                  t0 += Date.now() - waitingSince;
+                  step();
+                }, ENTER_TIMEOUT, function () {
+                  finish('pre-scene-timeout', null);
+                });
+                return;
+              }
               try { it.update(); } catch (e) {}
+              if (!mapSceneReady($gameMap.mapId())) return setTimeout(step, 16);
               if (it.isRunning() && Date.now() - t0 < 4000) return setTimeout(step, 16);
               trace('gen:pre@' + u[0] + 'e' + u[1] + 'p' + u[2]);
               next();
@@ -2305,8 +2418,6 @@
         // 踩点页跑完之后，事件本身可能已经被移动路线挪走了（CE6 就把 ev35 从
         // (6,21) 挪到了别处）。所以要**跑完 pre 再摆玩家**。
         //
-        var placeAtEvent = function (fn) { placeByLanding(node); fn(); };
-
         var begin = function (prepErr) {
           if (tok !== S.tok) return cb('stale');
           if (prepErr) return finish(String(prepErr), null);
@@ -2314,24 +2425,38 @@
           if (!src.map) return cb('no-map');
           S.genMode = true;
           S.genCb = null;          // 整页跑法自己收尾，不走到站钩子
-          var sameMap = !!(j.parentState && j.parentState.m === src.map);
-          if (sameMap) {
-            // 开关幂等补一遍（跨页时父出口里通常已经是开的），再让引擎刷新事件页
+          stopReplay();
+          S.active = null;
+          var arrive = function (syntheticTransfer) {
+            if (tok !== S.tok) return;
             (src.needs || []).forEach(function (id) {
-              try { $gameSwitches.setValue(Number(id), true); } catch (e) {}
+              $gameSwitches.setValue(Number(id), true);
             });
-            try { $gameMap.requestRefresh(); } catch (e) {}
-            trace('gen:inherit@' + src.map);
-            runPre(function () { placeAtEvent(beginUnitRun); });
-            return;
-          }
-          trace('gen:enter@' + src.map + '<-' + (j.parentState ? j.parentState.m : '-'));
-          enterMap(src.map, src.event, src.px, src.py, src.needs, function () {
-            if (tok !== S.tok) return cb('stale');
-            runPre(function () { placeAtEvent(beginUnitRun); });
-          }, tok, function (why) {
-            finish('enter-' + why, null);
-          }, src.anchor);
+            $gameMap.refreshIfNeeded();
+            var interactive = src.trigger === 0 || src.trigger === 1 || src.trigger === 2;
+            // 补上跳图到手动触发事件时省略的入场淡入。
+            var screen = $gameScreen;
+            if (syntheticTransfer && interactive && screen._brightness === 0 &&
+                !screen._fadeInDuration && !screen._fadeOutDuration) {
+              screen.startFadeIn(1);
+              screen.updateFadeIn();
+            }
+            placeByLanding(node);
+            beginUnitRun();
+          };
+          runPre(function () {
+            if ($gameMap.mapId() === src.map) {
+              trace('gen:inherit@' + src.map);
+              arrive(false);
+              return;
+            }
+            trace('gen:enter@' + src.map + '<-' + $gameMap.mapId());
+            enterMap(src.map, src.event, src.px, src.py, [], function () {
+              arrive(true);
+            }, tok, function (why) {
+              finish('enter-' + why, null);
+            }, src.anchor, src.replayParent ? src.dir : undefined);
+          });
         };
 
         var started = 0;
@@ -2391,10 +2516,29 @@
           S.phase = 'idle';
           S.genMode = false;
           trace('unit:' + (why || 'end') + ':' + ($gameMap ? $gameMap.mapId() : -1));
-          setTimeout(function () {
+          var screen = $gameScreen;
+          var fadeFrames = Math.max(screen._fadeInDuration, screen._fadeOutDuration);
+          // 页已执行完且画面收起时，走完普通淡入淡出的剩余帧即可取快照。
+          if (why === 'end' && !renderEnabled && !$gamePlayer.isTransferring() && fadeFrames <= 24) {
+            for (var frame = 0; frame < fadeFrames; frame++) {
+              screen.updateFadeOut();
+              screen.updateFadeIn();
+            }
+          }
+          var deadline = Date.now() + 260;
+          var fadeDeadline = deadline + 400;
+          var saveWhenSettled = function () {
             if (tok !== S.tok) return;
+            var now = Date.now();
+            // 常见淡入淡出需要 24 帧，旧的 260ms 可能会拍到半黑画面。
+            var fading = screen._fadeInDuration || screen._fadeOutDuration;
+            if ((now < deadline || (fading && now < fadeDeadline)) && snapshotSettling()) {
+              setTimeout(saveWhenSettled, 16);
+              return;
+            }
             finish(null, { in: S.in, out: snap() });
-          }, 260);
+          };
+          saveWhenSettled();
         };
 
         var waitUnit = function () {
@@ -2513,12 +2657,24 @@
     };
   }
 
+  // 只控制绘制，地图、事件、动画计时与场景切换沿用引擎更新循环。
+  var renderEnabled = true;
+  window.stageRender = function (enabled) { renderEnabled = enabled !== false; };
   function patchRender() {
-    if (typeof Graphics._canRender !== 'function') return;
-    var canRender = Graphics._canRender;
-    Graphics._canRender = function () {
-      return !S.paused && canRender.apply(this, arguments);
-    };
+    if (typeof Graphics._canRender === 'function') {
+      var canRender = Graphics._canRender;
+      Graphics._canRender = function () {
+        return !S.paused && renderEnabled && canRender.apply(this, arguments);
+      };
+    } else if (typeof Graphics.render === 'function') {
+      var render = Graphics.render;
+      Graphics.render = function () {
+        if (renderEnabled) return render.apply(this, arguments);
+        this._skipCount = 0;
+        this._rendered = false;
+        this.frameCount++;
+      };
+    }
   }
 
   // 后台生成时画面收起来，声音也得一起收，不然用户会被一整局 BGM/SE 砸着

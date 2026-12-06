@@ -32,11 +32,17 @@ BUNDLE_VERSION = 6
 # bundle 7 = 节点多了 trigger/evx/evy/evdir + 落点 anchor（同图继承父状态）
 # bundle 8 = 内容重复节点合并（hidden/rep/group）+ 虚拟起点 __start__，
 #            去掉「接着」虚线（无前置节点统一挂起点）
-BUNDLE_VERSION = 8
+# bundle 9 = 前置页随父边保存，跨地图的手动触发事件保留自身落点
+# bundle 10 = 识别共享开关的自动事件之间的传送顺序
+# bundle 11 = 独立公共事件记录数据库 ID 和预览所需的上下文
+BUNDLE_VERSION = 11
 # state 6 = in 改成「父节点出口的原样继承」（不再每次重新进图）+ 落点按节点算，
 #           旧 in 里玩家全站在地图入口，不能再信
 # state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了
-STATE_VERSION = 10
+# state 11 = 按地图顺序执行前置页，修正跨地图手动触发页的入口画面
+# state 12 = MV 换图等待读取完成，重跑受影响的前置页和继承链
+# state 13 = 恢复同图传送朝向，重跑受影响的传送、串图和错误地图快照
+STATE_VERSION = 13
 GAME_PICKER_LOCK = threading.Lock()
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -340,12 +346,24 @@ def node_sig(node: dict) -> str:
     return hashlib.md5(key.encode("utf-8")).hexdigest()[:12]
 
 
+def _map_event_ids(www: Path) -> dict[int, frozenset]:
+    rosters = {}
+    for path in (www / "data").glob("Map[0-9]*.json"):
+        try:
+            mid = int(path.stem[3:])
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            rosters[mid] = frozenset(ev["id"] for ev in data["events"] if ev)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return rosters
+
+
 def states_load(www: Path, graph: dict) -> dict:
     """读节点状态。所有节点都有入口快照，供后续节点继承的节点还需要出口快照。"""
-    out: dict = {}
+    records: dict = {}
     p = states_path(www)
     if not p.is_file():
-        return out
+        return records
     sigs = {n["id"]: node_sig(n) for n in graph.get("nodes", [])}
     try:
         for line in p.read_text(encoding="utf-8").splitlines():
@@ -358,11 +376,12 @@ def states_load(www: Path, graph: dict) -> dict:
                 st = doc.get("state")
                 if not sid or not isinstance(st, dict) or not st.get("in"):
                     continue
-                if doc.get("v") is not None and doc.get("v") != STATE_VERSION:
+                version = doc.get("v")
+                if version not in (None, 11, 12, STATE_VERSION):
                     continue
                 if doc.get("sig") and doc.get("sig") != sigs.get(sid):
                     continue
-                out[sid] = st
+                records[sid] = (version, st)
             except Exception:
                 continue
     except OSError:
@@ -370,8 +389,43 @@ def states_load(www: Path, graph: dict) -> dict:
     parents = node_parents(graph)
     # 图更新后，原先只需入口的节点可能成为新节点的父级。
     for sid in _exit_nodes(graph, parents):
-        if sid in out and not out[sid].get("out"):
-            out.pop(sid)
+        if sid in records and not records[sid][1].get("out"):
+            records.pop(sid, None)
+
+    out = {sid: state for sid, (version, state) in records.items() if version == STATE_VERSION}
+    if len(out) == len(records):
+        return out
+
+    is_mv = (www / "js" / "rpg_core.js").is_file()
+    rebuild_v11 = mv_transfer_rebuild(graph) if is_mv else set()
+    rosters = _map_event_ids(www) if is_mv else {}
+    known_rosters = set(rosters.values())
+    rebuild = {
+        n["id"] for n in graph.get("nodes", [])
+        if n["source"].get("updatesTransferDirection") or n["source"].get("replayParent")
+    }
+    for sid in [BASE_ID, *node_order(graph, parents)]:
+        if sid in out or sid not in records or sid in rebuild:
+            continue
+        version, state = records[sid]
+        if version != 12 and sid in rebuild_v11:
+            continue
+        parent = parents.get(sid)
+        # 父级刚升级重跑时，旧子级仍继承的是重跑前的出口状态。
+        if parent and (parent not in out or records[parent][0] == STATE_VERSION):
+            continue
+        for shot in (state.get("in"), state.get("out")):
+            if not isinstance(shot, dict):
+                continue
+            mid, events = shot.get("m"), shot.get("ev")
+            if not isinstance(mid, int) or mid not in rosters or not isinstance(events, list):
+                continue
+            ids = frozenset(row[0] for row in events if isinstance(row, list) and row and isinstance(row[0], int))
+            # 比本图多出的事件恰好构成另一张图的完整名单，是旧版换图留下的数据。
+            if ids - rosters[mid] and ids in known_rosters:
+                break
+        else:
+            out[sid] = state
     return out
 
 
@@ -431,7 +485,7 @@ def _generatable(n: dict) -> bool:
     return _playable(n) and bool((n.get("source") or {}).get("map"))
 
 
-def node_order(graph: dict) -> list:
+def node_order(graph: dict, parents: dict | None = None) -> list:
     """按深度排序：父节点一定排在子节点前面。
 
     只算「有地图」的节点：纯公共事件节点（`ceXXX`，map=0）没有地图可进，
@@ -443,8 +497,19 @@ def node_order(graph: dict) -> list:
         for n in (graph.get("nodes") or [])
         if _generatable(n)
     ]
-    return [n["id"] for n in sorted(nodes, key=lambda n: ((n.get("pos") or {}).get("depth", 0),
-                                                          n["id"]))]
+    ordered = [n["id"] for n in sorted(nodes, key=lambda n: ((n.get("pos") or {}).get("depth", 0),
+                                                             n["id"]))]
+    parents = node_parents(graph) if parents is None else parents
+    remaining = set(ordered)
+    result = []
+    for nid in ordered:
+        chain = []
+        while nid in remaining:
+            remaining.remove(nid)
+            chain.append(nid)
+            nid = parents.get(nid)
+        result.extend(reversed(chain))
+    return result
 
 
 def node_parents(graph: dict) -> dict:
@@ -473,6 +538,16 @@ def node_parents(graph: dict) -> dict:
             other[b] = a
     out = dict(other)
     out.update(tree)
+    for node in nodes:
+        parent = (node.get("source") or {}).get("replayParent")
+        if parent not in depth or parent in virtual:
+            continue
+        nid = node["id"]
+        ancestor = parent
+        while ancestor and ancestor != nid:
+            ancestor = out.get(ancestor)
+        if ancestor != nid:
+            out[nid] = parent
     return out
 
 
@@ -482,6 +557,25 @@ def _exit_nodes(graph: dict, parents: dict) -> set[str]:
         parents[n["id"]] for n in graph.get("nodes", [])
         if n["id"] in parents and _generatable(n)
     }
+
+
+def mv_transfer_rebuild(graph: dict) -> set[str]:
+    """重跑旧版 MV 快照中包含跨图前置流程的节点，以及继承它们的节点。"""
+    parent = node_parents(graph)
+    node_maps = {n["id"]: (n.get("source") or {}).get("map") for n in graph.get("nodes", [])}
+    rebuild = set()
+    for edge in graph.get("edges", []):
+        source, target = edge["from"], edge["to"]
+        if not edge.get("pre") or parent.get(target) != source:
+            continue
+        maps = {node_maps[source], node_maps[target]}
+        maps.update(unit[0] for unit in edge["pre"])
+        if len(maps) > 1:
+            rebuild.add(target)
+    for node in node_order(graph, parent):
+        if parent.get(node) in rebuild:
+            rebuild.add(node)
+    return rebuild
 
 
 # ---------------------------------------------------------------- 状态
@@ -1014,6 +1108,14 @@ class Handler(SimpleHTTPRequestHandler):
         for n in State.graph.get("nodes", []):
             if n["id"] == node_id:
                 out = dict(n)
+                src = n.get("source") or {}
+                if State.game and src.get("commonId") and not src.get("needsMap"):
+                    picture_dir = State.game["www"] / "img" / "pictures"
+                    out["missingPictures"] = [
+                        name for name in src.get("commonPictures", [])
+                        if not any((picture_dir / (name + ext)).is_file()
+                                   for ext in (".png", ".png_", ".rpgmvp"))
+                    ]
                 st = State.states.get(node_id)
                 if st:
                     # 预览用入口快照：节点起点那一刻的世界
@@ -1045,8 +1147,13 @@ class Handler(SimpleHTTPRequestHandler):
             pstate = base.get("in") or base.get("out")
             if not pstate:
                 return self._json({"ok": False, "error": "先要基准状态", "need": BASE_ID})
+        parent_edge = next(
+            (e for e in graph.get("edges", []) if e["from"] == pid and e["to"] == node_id and not e.get("weak")),
+            {},
+        )
         return self._json({
             "ok": True, "node": node, "parent": pid, "parentState": pstate,
+            "pre": parent_edge.get("pre", []),
             "needsExit": node_id in _exit_nodes(graph, parents),
         })
 
