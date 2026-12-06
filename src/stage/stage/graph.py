@@ -189,8 +189,9 @@ def _landing(ctx: dict, cmds: list[dict] | None, entry: dict | None):
             ex = ey = None
     if ex is not None and not (ex == 0 and ey == 0) and trig in (0, 1, 2):
         if trig == 1:
-            # 隐形踩点格站上去；有立绘的 NPC 站它正前方（朝向由引擎按候选规则挑）
-            return None, None, [ex, ey], ("touch-front" if ctx.get("hasSprite") else "touch")
+            # 低于或高于角色的事件即使有火焰等图像，也是在事件格上触发。
+            blocks_tile = ctx.get("hasSprite") and ctx.get("priorityType", 1) == 1
+            return None, None, [ex, ey], ("touch-front" if blocks_tile else "touch")
         d = int(ctx.get("evdir") or 2)
         return None, None, [ex + _DIR_DX.get(d, 0), ey + _DIR_DY.get(d, 1)], "front"
 
@@ -994,8 +995,8 @@ def _iter_units(game: GameData):
                         "evx": ev.get("x"),
                         "evy": ev.get("y"),
                         "evdir": ev.get("direction", 2),
-                        # 这一页有没有立绘：有立绘的是 NPC，站上去会穿模，
-                        # 落点改成「它朝向的前方一格」。
+                        "priorityType": page.get("priorityType", 1),
+                        # 同层的可见 NPC 通常需要站在相邻格。
                         "hasSprite": bool((page.get("image") or {}).get("characterName")),
                     },
                     cmds,

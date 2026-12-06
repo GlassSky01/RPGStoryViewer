@@ -2310,6 +2310,8 @@
         e._waitCount = 0;
         e._jumpCount = 0;
       });
+      // 直接恢复队伍成员绕过 addActor/removeActor，跟随者需要重新绑定贴图。
+      $gamePlayer.refresh();
       $gamePlayer.locate(s.p[0], s.p[1]);
       $gamePlayer._moveRouteForcing = false;
       $gamePlayer._moveRoute = null;

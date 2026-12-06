@@ -35,14 +35,16 @@ BUNDLE_VERSION = 6
 # bundle 9 = 前置页随父边保存，跨地图的手动触发事件保留自身落点
 # bundle 10 = 识别共享开关的自动事件之间的传送顺序
 # bundle 11 = 独立公共事件记录数据库 ID 和预览所需的上下文
-BUNDLE_VERSION = 11
+# bundle 12 = 有图像的踩点事件按页优先级选落点
+BUNDLE_VERSION = 12
 # state 6 = in 改成「父节点出口的原样继承」（不再每次重新进图）+ 落点按节点算，
 #           旧 in 里玩家全站在地图入口，不能再信
 # state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了
 # state 11 = 按地图顺序执行前置页，修正跨地图手动触发页的入口画面
 # state 12 = MV 换图等待读取完成，重跑受影响的前置页和继承链
 # state 13 = 恢复同图传送朝向，重跑受影响的传送、串图和错误地图快照
-STATE_VERSION = 13
+# state 14 = 重跑改为站在事件格上的踩点及其后续节点
+STATE_VERSION = 14
 GAME_PICKER_LOCK = threading.Lock()
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -377,7 +379,7 @@ def states_load(www: Path, graph: dict) -> dict:
                 if not sid or not isinstance(st, dict) or not st.get("in"):
                     continue
                 version = doc.get("v")
-                if version not in (None, 11, 12, STATE_VERSION):
+                if version not in (None, 11, 12, 13, STATE_VERSION):
                     continue
                 if doc.get("sig") and doc.get("sig") != sigs.get(sid):
                     continue
@@ -396,23 +398,31 @@ def states_load(www: Path, graph: dict) -> dict:
     if len(out) == len(records):
         return out
 
-    is_mv = (www / "js" / "rpg_core.js").is_file()
+    has_pre_v13 = any(version in (None, 11, 12) for version, _ in records.values())
+    is_mv = has_pre_v13 and (www / "js" / "rpg_core.js").is_file()
     rebuild_v11 = mv_transfer_rebuild(graph) if is_mv else set()
     rosters = _map_event_ids(www) if is_mv else {}
     known_rosters = set(rosters.values())
-    rebuild = {
+    rebuild_v13 = {
         n["id"] for n in graph.get("nodes", [])
         if n["source"].get("updatesTransferDirection") or n["source"].get("replayParent")
     }
+    rebuild_touch = {
+        n["id"] for n in graph.get("nodes", [])
+        if n["source"].get("land") == "touch" and n["source"].get("hasSprite")
+    }
     for sid in [BASE_ID, *node_order(graph, parents)]:
-        if sid in out or sid not in records or sid in rebuild:
+        if sid in out or sid not in records or sid in rebuild_touch:
             continue
         version, state = records[sid]
-        if version != 12 and sid in rebuild_v11:
+        if (version in (None, 11) and sid in rebuild_v11) or (version != 13 and sid in rebuild_v13):
             continue
         parent = parents.get(sid)
         # 父级刚升级重跑时，旧子级仍继承的是重跑前的出口状态。
         if parent and (parent not in out or records[parent][0] == STATE_VERSION):
+            continue
+        if version == 13:
+            out[sid] = state
             continue
         for shot in (state.get("in"), state.get("out")):
             if not isinstance(shot, dict):
