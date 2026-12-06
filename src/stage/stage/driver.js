@@ -2293,7 +2293,7 @@
           next();
         };
 
-        // 一个节点 = 一个事件页：拍「入口」，把整页跑完拍「出口」。
+        // 一个节点 = 一个事件页：都拍「入口」，有后续依赖的节点还要跑完拍「出口」。
         // 子节点拿父节点的出口当起点，所以每一页在全游戏里只真跑一次，
         // 相对的移动路线不会被上一层再叠一遍。
         //
@@ -2346,6 +2346,13 @@
             return;
           }
           S.in = snap();
+          if (j.needsExit === false) {
+            S.ff = false;
+            S.phase = 'idle';
+            trace('unit:entry-only');
+            finish(null, { in: S.in });
+            return;
+          }
           stopReplay();
           $gameScreen.clearPictures();
           S.active = null;

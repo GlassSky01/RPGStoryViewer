@@ -340,12 +340,13 @@ def node_sig(node: dict) -> str:
     return hashlib.md5(key.encode("utf-8")).hexdigest()[:12]
 
 
-def states_load(www: Path, sigs: dict | None = None) -> dict:
-    """读节点状态。每条是 {"in": 入口快照, "out": 出口快照}。"""
+def states_load(www: Path, graph: dict) -> dict:
+    """读节点状态。所有节点都有入口快照，供后续节点继承的节点还需要出口快照。"""
     out: dict = {}
     p = states_path(www)
     if not p.is_file():
         return out
+    sigs = {n["id"]: node_sig(n) for n in graph.get("nodes", [])}
     try:
         for line in p.read_text(encoding="utf-8").splitlines():
             line = line.strip()
@@ -359,13 +360,18 @@ def states_load(www: Path, sigs: dict | None = None) -> dict:
                     continue
                 if doc.get("v") is not None and doc.get("v") != STATE_VERSION:
                     continue
-                if sigs is not None and doc.get("sig") and doc.get("sig") != sigs.get(sid):
+                if doc.get("sig") and doc.get("sig") != sigs.get(sid):
                     continue
                 out[sid] = st
             except Exception:
                 continue
     except OSError:
         pass
+    parents = node_parents(graph)
+    # 图更新后，原先只需入口的节点可能成为新节点的父级。
+    for sid in _exit_nodes(graph, parents):
+        if sid in out and not out[sid].get("out"):
+            out.pop(sid)
     return out
 
 
@@ -421,6 +427,10 @@ def _playable(n: dict) -> bool:
     return not (n.get("source") or {}).get("virtual")
 
 
+def _generatable(n: dict) -> bool:
+    return _playable(n) and bool((n.get("source") or {}).get("map"))
+
+
 def node_order(graph: dict) -> list:
     """按深度排序：父节点一定排在子节点前面。
 
@@ -431,7 +441,7 @@ def node_order(graph: dict) -> list:
     nodes = [
         n
         for n in (graph.get("nodes") or [])
-        if _playable(n) and (n.get("source") or {}).get("map")
+        if _generatable(n)
     ]
     return [n["id"] for n in sorted(nodes, key=lambda n: ((n.get("pos") or {}).get("depth", 0),
                                                           n["id"]))]
@@ -464,6 +474,14 @@ def node_parents(graph: dict) -> dict:
     out = dict(other)
     out.update(tree)
     return out
+
+
+def _exit_nodes(graph: dict, parents: dict) -> set[str]:
+    """哪些节点的出口会被生成队列里的其他节点读取。"""
+    return {
+        parents[n["id"]] for n in graph.get("nodes", [])
+        if n["id"] in parents and _generatable(n)
+    }
 
 
 # ---------------------------------------------------------------- 状态
@@ -650,8 +668,7 @@ def open_game(raw: str) -> dict:
 
     with State.lock:
         State.graph = graph_payload
-        sigs = {n["id"]: node_sig(n) for n in (graph_payload.get("nodes") or [])}
-        State.states = states_load(www, sigs)
+        State.states = states_load(www, graph_payload)
         State.game = {
             "root": root,
             "www": www,
@@ -867,6 +884,10 @@ class Handler(SimpleHTTPRequestHandler):
                     graph = State.graph
                 if not g:
                     return self._json({"ok": False, "error": "没有打开游戏"}, status=400)
+                if not st.get("out"):
+                    parents = node_parents(graph)
+                    if nid in _exit_nodes(graph, parents):
+                        return self._json({"ok": False, "error": "缺少出口快照"}, status=400)
                 sig = ""
                 for n in (graph or {}).get("nodes") or []:
                     if n.get("id") == nid:
@@ -1010,7 +1031,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"ok": False, "error": "没有这个节点"}, status=404)
         if not _playable(node):
             return self._json({"ok": False, "error": "这是虚拟起点，不能生成"}, status=400)
-        pid = node_parents(graph).get(node_id)
+        parents = node_parents(graph)
+        pid = parents.get(node_id)
         if pid:
             ps = states.get(pid)
             # 父节点的出口状态 = 这个节点的起点
@@ -1023,7 +1045,10 @@ class Handler(SimpleHTTPRequestHandler):
             pstate = base.get("in") or base.get("out")
             if not pstate:
                 return self._json({"ok": False, "error": "先要基准状态", "need": BASE_ID})
-        return self._json({"ok": True, "node": node, "parent": pid, "parentState": pstate})
+        return self._json({
+            "ok": True, "node": node, "parent": pid, "parentState": pstate,
+            "needsExit": node_id in _exit_nodes(graph, parents),
+        })
 
     def _game(self, rel: str) -> None:
         if not State.game:
