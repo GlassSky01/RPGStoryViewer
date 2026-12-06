@@ -1,53 +1,50 @@
-# stage
+# Web 服务
 
-`stage` 提供本地 HTTP 服务、剧情图和引擎回放。支持 RPG Maker MV / MZ，预览 iframe 加载游戏自己的引擎脚本、插件和素材。缓存、回放快照和视图保存在与游戏 `data` 同级的 `.stage`。
+## 启动与导入
 
-## 用法
-
-桌面拖拽导入见 [桌面版说明](../../desktop/README.md)。从项目根目录运行浏览器版：
+从项目根目录运行以下命令。
 
 ```powershell
 cd src\stage
 python -m stage serve --port 8765
 ```
 
-打开终端打印的 `STAGE_URL`，点击首页箭头可弹出本机 Windows 文件夹选择窗口。也可在下方输入游戏目录或 `Game.exe` 的路径，或从最近打开列表进入游戏。启动命令接受可选的游戏路径位置参数，用于直接打开游戏。
+浏览器打开终端打印的 `STAGE_URL`。首页箭头会在服务所在的 Windows 桌面弹出文件夹选择窗口。也可在输入框粘贴游戏目录或 `Game.exe` 的完整路径，支持资源管理器复制的带引号路径。服务监听 `127.0.0.1`。
 
-以下命令也在 `src\stage` 下执行：
+## 命令行
+
+以下命令在 `src\stage` 运行。
 
 ```powershell
-# 解析并导出到 out\data\graph.json
-python -m stage build "D:\Games\某游戏"
-
-# 服务已启动且游戏已打开时，将示例节点截图保存到 _shot.png
+python -m stage serve --port 8765 "D:\Games\Example"
+python -m stage build "D:\Games\Example" -o out
 python -m stage shot m7e4p1 --url http://127.0.0.1:8765
 ```
 
-截图命令中的节点 ID 和 URL 按实际游戏与终端输出替换。
+`serve` 可在启动时打开指定游戏，`build` 导出 `out/data/graph.json`。`shot` 需要已打开游戏的服务与 Chrome 或 Edge。请使用实际节点 ID 和服务地址，截图默认写入 `_shot.png`。
 
-## 主要接口
+## 本地数据
 
-| 方法 | 路径 | 作用 |
-|---|---|---|
-| GET | `/`、`/app.js`、`/driver.js` | 节点图界面与回放驱动 |
-| GET | `/api/state`、`/api/recent` | 当前游戏信息与最近打开列表 |
-| GET | `/data/graph.json` | 当前节点图 |
-| GET | `/api/node/<id>` | 节点数据与可用的入口快照 |
-| GET | `/api/pending`、`/api/gen/<id>` | 待生成队列与单节点生成参数 |
-| GET | `/game/__stage.html`、`/game/*` | 预览页面与游戏原文件 |
-| POST | `/api/open` | 按 `{path}` 打开游戏，优先读取匹配的缓存 |
-| POST | `/api/pick-game` | 从本机首页打开 Windows 文件夹选择窗口，返回选择的路径 |
-| POST | `/api/stage` | 把当前图写入游戏的 `.stage` |
-| POST | `/api/state` | 保存回放快照 |
-| GET / POST | `/api/view` | 读取或保存图的平移与缩放 |
-| POST | `/api/close` | 关闭当前游戏并清空服务端内存中的图和快照 |
-| POST | `/api/unstage` | 删除当前游戏的 `.stage` |
+| 文件 | 用途 |
+|---|---|
+| `.stage/bundle.json`、`meta.json` | 剧情图和缓存元信息 |
+| `.stage/states.jsonl` | 回放入口和出口快照 |
+| `.stage/view.json` | 图的平移与缩放 |
+| `.stage/gen.log`、`engine.log` | 生成和引擎错误 |
+| `%LOCALAPPDATA%\RPG剧情图\recent.json` | 最近打开记录 |
 
-## 构图与回放
+`.stage` 与游戏的 `data` 同级。游戏目录不可写入时仍可查看已解析的剧情图。设置 `STAGE_DATA_DIR` 可以指定最近打开记录所在的目录。
 
-1. [rpgcg](../cg-extract/rpgcg/README.md) 识别引擎、加载地图与公共事件数据，并用抽象解释器提取对白和开关信息。
-2. [graph.py](stage/graph.py) 为有对白的地图事件页生成节点，构建页切换和开关依赖等关系，合并重复卡片并计算布局。没有前置的节点连到虚拟起点。地图落点以 `System.json` 的起点和场所移动指令为依据。
-3. [app.js](web/app.js) 在后台生成缺失的快照并写入 `.stage/states.jsonl`。生成时可跳过对白窗口，记录事件页开始前的 `in` 和跑完后的 `out`。有可用父节点快照时，用父节点的 `out` 作为子节点的起点。
-4. [driver.js](stage/driver.js) 在预览时恢复可用的入口快照，并从事件页开头用原引擎执行。页内跳转按对白指令位置定位，优先复用内存中的检查点。
+## HTTP 接口
 
-对白列表包含静态解析得到的各个分支。预览只经过当前条件和选项命中的对白，独立公共事件也可能缺少可回放的地图入口。详见 [实现笔记](../../NOTES.md#6-已知限制)。
+| 操作 | 接口 |
+|---|---|
+| 打开或关闭游戏 | `POST /api/open`（`{path}`）、`POST /api/close` |
+| 选择本机游戏文件夹 | `POST /api/pick-game` |
+| 读取当前状态、最近记录和图 | `GET /api/state`、`/api/recent`、`/data/graph.json` |
+| 读取节点与生成参数 | `GET /api/node/<id>`、`/api/pending`、`/api/gen/<id>` |
+| 保存快照、图或视图 | `POST /api/state`、`/api/stage`、`/api/view` |
+| 读取视图 | `GET /api/view` |
+| 加载预览和游戏资源 | `GET /game/__stage.html`、`/game/*` |
+
+构图、快照和回放限制见 [开发维护](../../NOTES.md#回放约束)。
