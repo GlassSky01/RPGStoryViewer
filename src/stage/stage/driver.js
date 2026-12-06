@@ -21,6 +21,7 @@
     ff: false,
     done: false,
     playing: false,
+    paused: false,
     timer: null,
     error: null,
     trace: [],
@@ -154,6 +155,7 @@
         total: S.lines.length,
         error: S.error,
         title: S.node ? S.node.title : '',
+        playing: S.playing,
         // 这一句是不是「引擎走不到、按剧本静态摆出来」的
         static: S.staticLine !== null && S.staticLine !== undefined,
       },
@@ -162,8 +164,9 @@
   }
 
   function waitFor(cond, cb, ms, onFail) {
-    var t0 = Date.now();
+    var t0 = previewNow();
     var id = setInterval(function () {
+      if (S.paused) return;
       var ok = false;
       try {
         ok = cond();
@@ -171,7 +174,7 @@
       if (ok) {
         clearInterval(id);
         cb();
-      } else if (Date.now() - t0 > (ms || 20000)) {
+      } else if (previewNow() - t0 > (ms || 20000)) {
         clearInterval(id);
         S.error = 'timeout';
         notify('error');
@@ -961,7 +964,7 @@
                 if ($gamePlayer.clearTransferInfo) $gamePlayer.clearTransferInfo();
               } catch (e) {}
               S.suppress = false;
-              setTimeout(cb, 60);
+              setTimeout(function () { whenPreviewRuns(cb); }, 60);
             },
             ENTER_TIMEOUT,
             function () {
@@ -1586,7 +1589,7 @@
     if (S.endTimer) clearInterval(S.endTimer);
     S.endTimer = setInterval(function () {
       var it = S.active;
-      if (!it || S.phase !== 'node') return;
+      if (S.paused || !it || S.phase !== 'node') return;
       if (!chainRunning(it)) {
         clearInterval(S.endTimer);
         S.endTimer = null;
@@ -1749,6 +1752,7 @@
   // ---------------------------------------------------------------- 控制
 
   function next() {
+    if (S.paused) return;
     if (S.mode === 'event') {
       // 上一句是「引擎走不到、静态摆出来」的：接着静态往下摆，
       // 别因为合成解释器已经跑完就直接收尾（用户会觉得「又走到头了」）。
@@ -1800,11 +1804,12 @@
   }
 
   function prev() {
-    if (S.line <= 0) return;
+    if (S.paused || S.line <= 0) return;
     jump(S.line - 1);
   }
 
   function jump(i) {
+    if (S.paused) return;
     // lines.length = 最后一句下面那个「本节点结束」占位块
     var top = Math.max(0, S.lines.length);
     i = Math.max(0, Math.min(top, i | 0));
@@ -1879,13 +1884,16 @@
       S.timer = null;
     }
     if (S.playing) {
+      var nextAt = previewNow() + 2200;
       S.timer = setInterval(function () {
+        if (S.paused || previewNow() < nextAt) return;
+        nextAt = previewNow() + 2200;
         if (!S.node || S.line >= S.lines.length - 1) {
           play(false);
           return;
         }
         next();
-      }, 2200);
+      }, 100);
     }
     notify('play');
   }
@@ -1894,7 +1902,7 @@
 
   // 串行化：切地图切到一半又点了别的节点，直接排队，别让两次切换交叉
   function endGo() {
-    clearTimeout(S.watchdog);
+    clearInterval(S.watchdog);
     S.watchdog = null;
     S.busy = false;
     // 进图卡住/超时也要放开：否则之后的跳转全被当成「还在进图」排队，点什么都没反应
@@ -1912,17 +1920,26 @@
       return;
     }
     S.busy = true;
-    clearTimeout(S.watchdog);
-    S.watchdog = setTimeout(function () {
+    if (S.playing) play(false);
+    clearInterval(S.watchdog);
+    var deadline = previewNow() + 45000;
+    S.watchdog = setInterval(function () {
+      if (S.paused || previewNow() < deadline) return;
       trace('watchdog');
       endGo();
-    }, 45000);
+    }, 250);
 
     S.tok = (S.tok || 0) + 1;
     var tok = S.tok;
     fetch('/api/node/' + encodeURIComponent(nodeId))
       .then(function (r) {
         return r.json();
+      })
+      .then(function (node) {
+        if (!S.paused) return node;
+        return new Promise(function (resolve) {
+          whenPreviewRuns(function () { resolve(node); });
+        });
       })
       .then(function (node) {
         if (tok !== S.tok) return;
@@ -2200,7 +2217,7 @@
               if ($gameMap.mapId() !== s.m) {
                 $gameMap.setup(s.m);
                 gotoScene(Scene_Map);
-                setTimeout(paint, 400);
+                setTimeout(function () { whenPreviewRuns(paint); }, 400);
                 return;
               }
             } catch (e) {}
@@ -2425,6 +2442,78 @@
   window.stageSnap = snap;
   window.stageRestore = applySnapshot;
 
+  var pauseStarted = 0;
+  var pausedTime = 0;
+  var pausedAudio = null;
+  var pausedMedia = new Set();
+
+  function previewNow() {
+    return (S.paused ? pauseStarted : Date.now()) - pausedTime;
+  }
+
+  function whenPreviewRuns(callback) {
+    if (S.paused) waitFor(function () { return true; }, callback);
+    else callback();
+  }
+
+  function pauseMedia(media) {
+    if (media.paused || media.ended) return;
+    pausedMedia.add(media);
+    media.pause();
+  }
+
+  function onMediaPlay(event) {
+    if (S.paused && event.target instanceof HTMLMediaElement) pauseMedia(event.target);
+  }
+
+  document.addEventListener('play', onMediaPlay, true);
+  window.stagePause = function (paused) {
+    if (S.paused === paused) return;
+    S.paused = paused;
+    if (paused) {
+      pauseStarted = Date.now();
+      pausedAudio = window.WebAudio && WebAudio._context;
+      if (pausedAudio && pausedAudio.state !== 'closed') pausedAudio.suspend().catch(function () {});
+      document.querySelectorAll('audio, video').forEach(pauseMedia);
+      var htmlAudio = window.Html5Audio && Html5Audio._audioElement;
+      if (htmlAudio) {
+        htmlAudio.addEventListener('play', onMediaPlay);
+        pauseMedia(htmlAudio);
+      }
+    } else {
+      pausedTime += Date.now() - pauseStarted;
+      if (window.Input) Input.clear();
+      if (window.TouchInput) TouchInput.clear();
+      if (pausedAudio && pausedAudio.state !== 'closed') pausedAudio.resume().catch(function () {});
+      pausedAudio = null;
+      pausedMedia.forEach(function (media) {
+        var playback = media.play();
+        if (playback) playback.catch(function () {});
+      });
+      pausedMedia.clear();
+    }
+  };
+
+  function patchPreviewClock() {
+    var updateMain = SceneManager.updateMain;
+    SceneManager.updateMain = function () {
+      if (!S.paused) return updateMain.apply(this, arguments);
+      // MV 自己排下一帧，仍需更新计时基准，避免恢复后补跑暂停期间的帧。
+      if (typeof this.requestUpdate === 'function') {
+        if (this._getTimeInMsWithoutMobileSafari) this._currentTime = this._getTimeInMsWithoutMobileSafari();
+        this.requestUpdate();
+      }
+    };
+  }
+
+  function patchRender() {
+    if (typeof Graphics._canRender !== 'function') return;
+    var canRender = Graphics._canRender;
+    Graphics._canRender = function () {
+      return !S.paused && canRender.apply(this, arguments);
+    };
+  }
+
   // 后台生成时画面收起来，声音也得一起收，不然用户会被一整局 BGM/SE 砸着
   var SOUND_ON = true;
   window.stageSound = function (on) {
@@ -2462,6 +2551,8 @@
   // ---------------------------------------------------------------- 启动
 
   patchBoot();
+  if (window.SceneManager && SceneManager.updateMain) patchPreviewClock();
+  if (window.Graphics) patchRender();
 
   window.addEventListener('load', function () {
     // 全局对象齐了才能往下走：

@@ -996,6 +996,7 @@
     }
     state.sel = id;
     ensurePlayer();
+    setPreviewPaused(false);
     $('#pl').style.display = 'none';
     setSelectedCards(new Set([repId]));
 
@@ -1062,6 +1063,7 @@
     var f = $('#player');
     if (state.gameId && f.dataset.gid !== state.gameId) {
       state.booted = false;
+      pending = null;
       f.dataset.gid = state.gameId;
       f.src = '/game/__stage.html?g=' + encodeURIComponent(state.gameId);
       $('#pl').style.display = 'flex';
@@ -1081,8 +1083,27 @@
   }
 
   var pending = null;
+  var previewPaused = false;
+
+  function syncPreviewControls() {
+    $('#pause').textContent = previewPaused ? '继续' : '暂停';
+    $('#pause').disabled = !state.booted;
+    $('#prev').disabled = previewPaused;
+    $('#next').disabled = previewPaused;
+    $('#play').disabled = previewPaused;
+  }
+
+  function setPreviewPaused(paused) {
+    previewPaused = paused;
+    var frame = $('#player');
+    frame.inert = paused;
+    var w = frame.contentWindow;
+    if (state.booted && w && w.stagePause) w.stagePause(paused);
+    syncPreviewControls();
+  }
 
   function jumpLine(i) {
+    if (previewPaused) return;
     var f = $('#player');
     if (!f.contentWindow) return;
     if (f.contentWindow.stageJump) {
@@ -1108,6 +1129,7 @@
     if (pf && e.source && e.source !== pf.contentWindow) return;
     if (d.kind === 'booted') {
       state.booted = true;
+      setPreviewPaused(previewPaused);
       $('#pl').style.display = 'flex';
       $('#pl').textContent = '选择一个节点';
       if (pending) { goTo(pending); pending = null; }
@@ -1141,6 +1163,11 @@
     }
     if (d.kind === 'line') {
       highlight(d.line || 0);
+      return;
+    }
+    if (d.kind === 'play') {
+      $('#play').classList.toggle('on', !!d.playing);
+      $('#play').textContent = d.playing ? '停止' : '自动播放';
       return;
     }
     if (d.kind === 'error') {
@@ -1216,7 +1243,10 @@
     this.textContent = on ? '停止' : '自动播放';
     f.contentWindow.stagePlay(on);
   };
+  $('#pause').onclick = function () { setPreviewPaused(!previewPaused); };
   $('#close').onclick = function () {
+    setPreviewPaused(true);
+    pending = null;
     $('#panel').classList.add('hide');
     setSelectedCards(new Set());
     state.sel = null;
