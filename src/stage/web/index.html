@@ -123,15 +123,21 @@
 
   /* ---------- 空状态 ---------- */
   #empty{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
-         background:var(--bg);z-index:20}
+         background:var(--bg);z-index:20;overflow:auto}
   #empty.hide{display:none}
-  .ezone{text-align:center;width:min(560px,86vw)}
-  .ezone .ring{width:76px;height:76px;margin:0 auto 22px;border:2px dashed #39425a;border-radius:20px;
-       display:flex;align-items:center;justify-content:center;color:#4d5872;font-size:28px;transition:.18s}
+  .ezone{text-align:center;width:min(560px,86vw);margin:auto;padding:24px 0}
+  .ezone .ring{width:76px;height:76px;margin:0 auto 10px;border:2px dashed #52617f;border-radius:20px;
+       display:flex;align-items:center;justify-content:center;background:var(--panel);color:#9fb0cc;
+       font-size:28px;transition:.18s}
+  .ezone .ring:hover:not(:disabled),.ezone .ring:focus-visible{border-color:var(--accent);color:var(--accent);background:#16203a}
   .ezone.over .ring{border-color:var(--accent);color:var(--accent);background:#16203a}
-  .etitle{font-size:19px;font-weight:600;margin-bottom:10px}
-  .ehint{font-size:12.5px;color:var(--dim);line-height:2}
-  .ehint code{background:#1d222c;padding:1px 6px;border-radius:4px;font-size:11.5px;color:#9fb0cc}
+  .etitle{font-size:19px;font-weight:600;margin-bottom:16px}
+  .eform{display:flex;gap:8px;width:min(420px,100%);margin:0 auto}
+  .eform input{flex:1;min-width:0;background:var(--panel);color:var(--fg);font:inherit;
+       padding:8px 10px;border:1px solid var(--line);border-radius:7px}
+  .eform input::placeholder{color:var(--dim)}
+  .eform button{flex:none}
+  .ehint{font-size:12.5px;color:var(--dim);margin-top:10px}
   .ebusy{margin-top:22px;font-size:13px;color:#9fb0cc;display:none}
   .ebusy.show{display:block}
   .spinner{display:inline-block;width:13px;height:13px;border:2px solid #2f3a4f;
@@ -207,13 +213,14 @@
 
 <div id="empty">
   <div class="ezone" id="ezone">
-    <div class="ring">↓</div>
-    <div class="etitle" id="etitle">把游戏拖进来</div>
-    <div class="ehint" id="ehint">
-      拖 <b>Game.exe</b> 或整个游戏文件夹到窗口任意位置<br>
-      不复制任何素材，只在游戏目录里写一个几百 KB 的 <code>www\.stage\</code>
-    </div>
-    <div class="ebusy" id="ebusy"><span class="spinner"></span><span id="ebusytext">正在解析剧情…</span></div>
+    <button class="ring" id="pickgame" type="button" aria-label="选择游戏文件夹" title="选择游戏文件夹"><span aria-hidden="true">↓</span></button>
+    <div class="etitle" id="etitle">添加游戏</div>
+    <form class="eform" id="gameform">
+      <input id="gamepath" type="text" aria-label="游戏文件夹或 Game.exe 路径" placeholder="游戏文件夹或 Game.exe 路径" autocomplete="off" spellcheck="false" required>
+      <button id="opengame" type="submit">打开</button>
+    </form>
+    <div class="ehint" id="ehint">点击箭头选择游戏文件夹</div>
+    <div class="ebusy" id="ebusy" role="status"><span class="spinner" aria-hidden="true"></span><span id="ebusytext">正在解析剧情…</span></div>
     <div class="recent" id="recent"></div>
   </div>
 </div>
@@ -223,6 +230,6 @@
 <div id="bgveil"></div>
 <div id="bgcap"></div>
 
-<script src="/app.js?v=11"></script>
+<script src="/app.js?v=12"></script>
 </body>
 </html>

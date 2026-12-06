@@ -8,10 +8,10 @@
 
 ```powershell
 cd src\stage
-python -m stage serve --port 8765 "D:\Games\某游戏"
+python -m stage serve --port 8765
 ```
 
-游戏路径是位置参数，可传入游戏目录或 `Game.exe`。服务监听 `127.0.0.1`，请在浏览器中打开终端打印的 `STAGE_URL`。首页可重新打开最近使用过的游戏。
+打开终端打印的 `STAGE_URL`，点击首页箭头可弹出本机 Windows 文件夹选择窗口。也可在下方输入游戏目录或 `Game.exe` 的路径，或从最近打开列表进入游戏。启动命令接受可选的游戏路径位置参数，用于直接打开游戏。
 
 以下命令也在 `src\stage` 下执行：
 
@@ -36,6 +36,7 @@ python -m stage shot m7e4p1 --url http://127.0.0.1:8765
 | GET | `/api/pending`、`/api/gen/<id>` | 待生成队列与单节点生成参数 |
 | GET | `/game/__stage.html`、`/game/*` | 预览页面与游戏原文件 |
 | POST | `/api/open` | 按 `{path}` 打开游戏，优先读取匹配的缓存 |
+| POST | `/api/pick-game` | 从本机首页打开 Windows 文件夹选择窗口，返回选择的路径 |
 | POST | `/api/stage` | 把当前图写入游戏的 `.stage` |
 | POST | `/api/state` | 保存回放快照 |
 | GET / POST | `/api/view` | 读取或保存图的平移与缩放 |

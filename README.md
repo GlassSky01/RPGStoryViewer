@@ -29,12 +29,12 @@ StoryGraph\
 
 ## 常用命令
 
-以下命令分别从项目根目录执行。浏览器版通过命令行传入游戏路径，再打开终端打印的 `STAGE_URL`。拖拽导入使用桌面版。
+以下命令分别从项目根目录执行。启动浏览器版后，打开终端打印的 `STAGE_URL`，可在首页选择游戏文件夹或输入游戏路径。桌面版也支持拖拽导入。
 
 ```powershell
 # 浏览器版
 cd src\stage
-python -m stage serve --port 8765 "D:\Games\某游戏"
+python -m stage serve --port 8765
 ```
 
 ```powershell

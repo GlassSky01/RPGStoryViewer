@@ -26,6 +26,7 @@
   var svg = $('#graph');
   var root = $('#root');
   var desktop = window.stageApp || null;   // Electron 注入；纯浏览器里为 null
+  if (desktop) $('#ehint').textContent = '点击箭头选择文件夹，也可以拖入游戏文件夹或 Game.exe';
 
   // ------------------------------------------------------------ 数据
   function load() {
@@ -685,6 +686,9 @@
     $('#etitle').style.display = on ? 'none' : '';
     $('#ehint').style.display = on ? 'none' : '';
     $('#recent').style.display = on ? 'none' : '';
+    $('#pickgame').disabled = on;
+    $('#gamepath').disabled = on;
+    $('#opengame').disabled = on;
   }
 
   function fmtKB(n) {
@@ -755,6 +759,34 @@
   async function reloadGraph() {
     await load();   // load() 末尾会 restoreView()，这里不要再 fit()，否则覆盖恢复的视图
   }
+
+  $('#gameform').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var path = $('#gamepath').value.trim();
+    if (path) openPath(path);
+    else $('#gamepath').focus();
+  });
+
+  $('#pickgame').addEventListener('click', async function () {
+    if (state.busy) return;
+    setBusy(true, '请在系统窗口中选择游戏文件夹…');
+    var path;
+    try {
+      var result = await (await fetch('/api/pick-game', { method: 'POST' })).json();
+      if (!result.ok) toast(result.error || '无法打开文件夹选择窗口');
+      else path = result.path;
+    } catch (e) {
+      toast('无法打开文件夹选择窗口：' + e.message);
+    } finally {
+      setBusy(false);
+    }
+    if (path) {
+      $('#gamepath').value = path;
+      openPath(path);
+    } else {
+      $('#pickgame').focus();
+    }
+  });
 
   // 最近打开
   async function loadRecent() {
@@ -855,7 +887,7 @@
         path = f.path;   // 老版 Electron 直接挂在 File 上
       }
       if (!path) {
-        return toast('没拿到文件路径。\n这个界面需要在桌面程序里运行（双击 RPG剧情图.exe），浏览器里不行。');
+        return toast('浏览器无法读取拖入文件的路径。请点击箭头选择文件夹，或粘贴游戏路径。');
       }
       openPath(path);
     });

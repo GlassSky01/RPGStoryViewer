@@ -37,6 +37,7 @@ BUNDLE_VERSION = 8
 #           旧 in 里玩家全站在地图入口，不能再信
 # state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了
 STATE_VERSION = 10
+GAME_PICKER_LOCK = threading.Lock()
 
 FROZEN = bool(getattr(sys, "frozen", False))
 if FROZEN:
@@ -278,6 +279,24 @@ def resolve_game(raw: str):
     except OSError:
         pass
     return None
+
+
+def pick_game_folder() -> str:
+    """在服务端所在的 Windows 桌面打开目录选择窗口。"""
+    from tkinter import TclError, Tk, filedialog
+
+    try:
+        window = Tk()
+        try:
+            window.withdraw()
+            window.attributes("-topmost", True)
+            return filedialog.askdirectory(
+                parent=window, title="选择 RPG Maker 游戏文件夹", mustexist=True
+            )
+        finally:
+            window.destroy()
+    except TclError as exc:
+        raise RuntimeError("无法打开 Windows 文件夹选择窗口") from exc
 
 
 def game_id(root: Path) -> str:
@@ -589,7 +608,7 @@ def open_game(raw: str) -> dict:
     if not hit:
         return {
             "ok": False,
-            "error": "这个路径里没找到 www/data/System.json，不像是 RPG Maker MV 游戏",
+            "error": "这个路径里没找到可打开的 RPG Maker MV / MZ 游戏，请确认所选文件夹或 Game.exe 的路径。",
         }
     root, www = hit
     gid = game_id(root)
@@ -828,6 +847,8 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/open":
                 body = self._body_json()
                 return self._json(open_game(body.get("path", "")))
+            if path == "/api/pick-game":
+                return self._pick_game()
             if path == "/api/state":
                 body = self._body_json()
                 nid = str(body.get("id") or "")
@@ -935,6 +956,23 @@ class Handler(SimpleHTTPRequestHandler):
             traceback.print_exc()
             return self._json({"ok": False, "error": str(exc)}, status=500)
         return self.send_error(404)
+
+    def _pick_game(self) -> None:
+        port = self.server.server_port
+        origin = self.headers.get("Origin")
+        if origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+            return self._json({"ok": False, "error": "请从 StoryGraph 首页打开选择窗口"}, status=403)
+        if sys.platform != "win32":
+            return self._json({"ok": False, "error": "此系统无法打开文件夹选择窗口，请输入游戏路径"})
+        if not GAME_PICKER_LOCK.acquire(blocking=False):
+            return self._json({"ok": False, "error": "文件夹选择窗口已打开"}, status=409)
+        try:
+            return self._json({"ok": True, "path": pick_game_folder()})
+        except (ImportError, OSError, RuntimeError):
+            traceback.print_exc()
+            return self._json({"ok": False, "error": "无法打开系统选择窗口，请输入游戏路径"}, status=500)
+        finally:
+            GAME_PICKER_LOCK.release()
 
     def _body_json(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
