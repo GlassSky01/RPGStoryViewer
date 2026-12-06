@@ -1,0 +1,19 @@
+# Dependencies and packaging output
+/desktop/node_modules/
+/desktop/resources/server/
+/desktop/dist/
+/build/
+
+# Generated graph and replay data
+/src/stage/out/
+/src/cg-extract/out/
+.stage/
+*_clean_map.json
+/src/stage/_shot.png
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local debugging scripts and screenshots
+/dev/

@@ -1,0 +1,16 @@
+{
+  "name": "rpg-stage",
+  "productName": "剧情节点图",
+  "version": "1.0.0",
+  "description": "RPG Maker MV 剧情节点图 + 真引擎回放",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "pack": "node pack.js"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.3.6",
+    "electron": "^45.6.1"
+  }
+}

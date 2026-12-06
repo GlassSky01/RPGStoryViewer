@@ -1,0 +1,1080 @@
+r"""本地服务：就地挂载游戏目录，解析剧情，把产物写进 www\.stage\。
+
+    python -m stage serve [--port 8765]
+
+设计：不复制任何素材。游戏目录被当作只读素材源直接挂载到 /game/，
+生成的剧情图写回 <游戏>\www\.stage\，删掉那个目录就完全还原。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shutil
+import sys
+import threading
+import traceback
+import webbrowser
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+APP_NAME = "RPG剧情图"
+APP_VERSION = "1.0.0"
+BUNDLE_FORMAT = "rpgcg-stage-bundle"
+BUNDLE_VERSION = 6
+# bundle 5 = 每句多带 cmd/dp（跳转靠指令下标而不是句子序号）
+# bundle 6 = cmd 改成「原表里的绝对下标」（分支里的句子以前记的是分支内序号）
+# 节点定义变了（整页合并、状态拆成 in/out）就加 1，老快照会被丢掉重跑
+# bundle 7 = 节点多了 trigger/evx/evy/evdir + 落点 anchor（同图继承父状态）
+# bundle 8 = 内容重复节点合并（hidden/rep/group）+ 虚拟起点 __start__，
+#            去掉「接着」虚线（无前置节点统一挂起点）
+BUNDLE_VERSION = 8
+# state 6 = in 改成「父节点出口的原样继承」（不再每次重新进图）+ 落点按节点算，
+#           旧 in 里玩家全站在地图入口，不能再信
+# state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了
+STATE_VERSION = 10
+
+FROZEN = bool(getattr(sys, "frozen", False))
+if FROZEN:
+    _MEI = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    WEB = _MEI / "web"
+    DRIVER_JS = _MEI / "driver.js"
+else:
+    _HERE = Path(__file__).resolve().parent
+    _PROJ = _HERE.parent
+    WEB = _PROJ / "web"
+    DRIVER_JS = _HERE / "driver.js"
+
+GAME_SCRIPTS = [
+    "js/libs/pixi.js",
+    "js/libs/pixi-tilemap.js",
+    "js/libs/pixi-picture.js",
+    "js/libs/fpsmeter.js",
+    "js/libs/lz-string.js",
+    "js/libs/iphone-inline-video.browser.js",
+    "js/rpg_core.js",
+    "js/rpg_managers.js",
+    "js/rpg_objects.js",
+    "js/rpg_scenes.js",
+    "js/rpg_sprites.js",
+    "js/rpg_windows.js",
+    "js/plugins.js",
+]
+
+# ---------------------------------------------------------------- 引擎脚本表
+# 上面那张 GAME_SCRIPTS 是 MV 的手抄表，MZ 一上来就全 404，所以现在**问游戏自己**：
+#   * MV：index.html 里把 <script src> 全列出来（最后一个是 js/main.js）
+#   * MZ：index.html 只有 js/main.js，真正的表在 main.js 的 `const scriptUrls = [...]`
+# 多出来的好处是插件/自定义脚本也能跟着走，不用维护这张表。
+_SCRIPT_SRC = re.compile(r'<script[^>]*\ssrc\s*=\s*"([^"]+)"', re.I)
+_LINK_TAG = re.compile(r"<link\b[^>]*>", re.I)
+_HREF_ATTR = re.compile(r'\shref\s*=\s*"([^"]+)"', re.I)
+_REL_ATTR = re.compile(r'\srel\s*=\s*"([^"]*)"', re.I)
+_MAIN_URLS = re.compile(r"scriptUrls\s*=\s*\[([^\]]*)\]", re.S)
+_URL_STR = re.compile(r"""["']([^"']+)["']""")
+
+
+def _read_text(p: Path) -> str:
+    try:
+        return p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _local_url(u: str) -> bool:
+    u = (u or "").strip()
+    if not u or u.startswith("#"):
+        return False
+    return not re.match(r"^(?:[a-z]+:)?//", u, re.I) and not u.startswith("data:")
+
+
+def _has_file(www: Path, u: str) -> bool:
+    try:
+        return (www / u.lstrip("/")).is_file()
+    except OSError:
+        return False
+
+
+def game_styles(www: Path) -> list[str]:
+    """页面要带的 css：以 index.html 里 `rel="stylesheet"` 的 <link> 为准。"""
+    out: list[str] = []
+    for tag in _LINK_TAG.findall(_read_text(www / "index.html")):
+        rel = _REL_ATTR.search(tag)
+        href = _HREF_ATTR.search(tag)
+        if not rel or "stylesheet" not in rel.group(1).lower() or not href:
+            continue
+        u = href.group(1)
+        if _local_url(u) and _has_file(www, u):
+            out.append(u.lstrip("/"))
+    if not out:
+        for c in ("fonts/gamefont.css", "css/game.css"):
+            if (www / c).is_file():
+                out.append(c)
+    return out
+
+
+def game_scripts(www: Path) -> tuple[list[str], str, str]:
+    """→ (引擎脚本, boot 脚本, 模式)。
+
+    模式 `page`：index.html 自己列了脚本（MV），页面按它逐个加载，最后 boot。
+    模式 `main`：index.html 只有 boot，脚本表在 boot 里（MZ）——这种 boot 自己
+    会去异步加载，页面不能重复加载，否则类被重定义、driver 的补丁白打。
+    """
+    idx = _read_text(www / "index.html")
+    scripts = [s.lstrip("/") for s in _SCRIPT_SRC.findall(idx)
+               if _local_url(s) and _has_file(www, s)]
+    if len(scripts) >= 2:
+        return scripts[:-1], scripts[-1], "page"
+    boot = scripts[0] if scripts else "js/main.js"
+    m = _MAIN_URLS.search(_read_text(www / boot))
+    urls: list[str] = []
+    if m:
+        urls = [u.lstrip("/") for u in _URL_STR.findall(m.group(1))
+                if _local_url(u) and _has_file(www, u)]
+    return urls, boot, "main"
+
+PAGE = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>stage</title>
+<!--STYLES-->
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden;}
+  canvas{display:block;}
+</style>
+</head>
+<body>
+<!--SCRIPTS-->
+<div id="stage-status" style="display:none"></div>
+<div id="stage-shot" style="display:none"></div>
+</body>
+</html>
+"""
+
+
+def _driver_ver() -> str:
+    """driver.js 的版本号（mtime），拼到 <script src> 上防浏览器用缓存。"""
+    try:
+        return str(int(DRIVER_JS.stat().st_mtime))
+    except OSError:
+        return '0'
+
+
+def _stage_page(www: Path | None = None) -> bytes:
+    """拼预览页：脚本表/样式都从游戏自己的文件里取（见 game_scripts）。"""
+    css: list[str] = []
+    scripts: list[str] = []
+    boot = "js/main.js"
+    mode = "page"
+    if www is not None:
+        try:
+            w = Path(www)
+            css = game_styles(w)
+            scripts, boot, mode = game_scripts(w)
+        except OSError:
+            pass
+
+    styles = "\n".join(f'<link rel="stylesheet" href="/game/{c}">' for c in css)
+    tag = lambda u: f'<script src="/game/{u}"></script>'
+    if mode == "page":
+        # MV：index.html 自己列了脚本 → 引擎类先到，再打补丁，最后 boot
+        body = "\n".join(tag(s) for s in scripts)
+        body += "\n" + '<script src="/driver.js?v=%s"></script>' % _driver_ver()
+        body += "\n" + tag(boot)
+    else:
+        # MZ：脚本由 main.js 自己异步加载（重复加载会把类重定义掉）。
+        # 所以只挂 boot，等类齐了再插 driver —— 即时补丁那时才有东西可打。
+        body = tag(boot) + """
+<script>
+(function () {
+  var n = 0;
+  (function poll() {
+    if (window.PluginManager && window.Game_Interpreter && window.Window_Message &&
+        window.Scene_Boot && window.SceneManager) {
+      var s = document.createElement('script');
+      s.src = '/driver.js?v=__DRIVER_VER__';
+      document.body.appendChild(s);
+    } else if (n++ < 3000) {
+      setTimeout(poll, 10);
+    }
+  })();
+})();
+</script>"""
+    body = body.replace('__DRIVER_VER__', _driver_ver())
+    return PAGE.replace("<!--STYLES-->", styles).replace("<!--SCRIPTS-->", body).encode("utf-8")
+
+
+# ---------------------------------------------------------------- 路径工具
+
+def data_dir() -> Path:
+    p = os.environ.get("STAGE_DATA_DIR")
+    if p:
+        return Path(p)
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if base:
+        return Path(base) / APP_NAME
+    return Path.home() / ("." + APP_NAME)
+
+
+def _probe(d: Path):
+    """d 是游戏根 / www 目录 / data 目录，返回 (game_root, www)。
+
+    两种布局：MV 打包带 `www\\`；MV 解包 / **MZ** 是根目录直接放 data、js。
+    判引擎只看 js 里有没有内核文件——MV 是 `rpg_core.js`，MZ 是 `rmmz_core.js`。
+    （只放开「能不能导入」，构图能出；MZ 的真引擎回放还没支持，见 NOTES §6。）
+    """
+    try:
+        if d.name.lower() == "www":
+            if (d / "data" / "System.json").is_file():
+                return d.parent, d
+            return None, None
+        w = d / "www"
+        if (w / "data" / "System.json").is_file():
+            return d, w
+        if (d / "data" / "System.json").is_file() and (
+            (d / "js" / "rpg_core.js").is_file() or (d / "js" / "rmmz_core.js").is_file()
+        ):
+            return d, d
+    except OSError:
+        pass
+    return None, None
+
+
+def resolve_game(raw: str):
+    """把用户拖进来的路径（文件 / 目录 / 目录里的一层子目录）解析成游戏根。"""
+    if not raw:
+        return None
+    p = Path(str(raw).strip().strip('"'))
+    try:
+        if p.is_file():
+            p = p.parent
+        p = p.resolve()
+    except (OSError, ValueError):
+        return None
+    if not p.is_dir():
+        return None
+
+    cur = p
+    for _ in range(8):
+        root, www = _probe(cur)
+        if www:
+            return root, www
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+    # 拖进来的可能是「游戏的上一级目录」
+    try:
+        for child in sorted(p.iterdir()):
+            if child.is_dir():
+                root, www = _probe(child)
+                if www:
+                    return root, www
+    except OSError:
+        pass
+    return None
+
+
+def game_id(root: Path) -> str:
+    return hashlib.sha1(str(root).lower().encode("utf-8")).hexdigest()[:12]
+
+
+def stage_dir(www: Path) -> Path:
+    return www / ".stage"
+
+
+# ---------------------------------------------------------------- 节点状态
+# states.jsonl：一行一个节点 {id, state}。追加写，做完一个就能立即用，
+# 中断后重启只要重读这个文件就知道哪些节点的状态已经生成过。
+
+BASE_ID = "__base__"
+
+
+def states_path(www: Path) -> Path:
+    return stage_dir(www) / "states.jsonl"
+
+
+def node_sig(node: dict) -> str:
+    """一个节点的「定义指纹」：源地图/事件/页、起始指令、需要的开关一变就变。
+
+    快照是按节点 id 存的，节点定义改了之后旧快照就对应不上了；用它来决定
+    哪些快照还能用、哪些要重跑，改一个节点不用把整局 227 个全重来。
+    """
+    src = node.get("source") or {}
+    key = json.dumps(
+        [
+            src.get("map"),
+            src.get("event"),
+            src.get("page"),
+            src.get("needs"),
+            src.get("turns_on"),
+            node.get("lineCount"),
+        ],
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.md5(key.encode("utf-8")).hexdigest()[:12]
+
+
+def states_load(www: Path, sigs: dict | None = None) -> dict:
+    """读节点状态。每条是 {"in": 入口快照, "out": 出口快照}。"""
+    out: dict = {}
+    p = states_path(www)
+    if not p.is_file():
+        return out
+    try:
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                doc = json.loads(line)
+                sid = doc.get("id")
+                st = doc.get("state")
+                if not sid or not isinstance(st, dict) or not st.get("in"):
+                    continue
+                if doc.get("v") is not None and doc.get("v") != STATE_VERSION:
+                    continue
+                if sigs is not None and doc.get("sig") and doc.get("sig") != sigs.get(sid):
+                    continue
+                out[sid] = st
+            except Exception:
+                continue
+    except OSError:
+        pass
+    return out
+
+
+def states_append(www: Path, node_id: str, state: dict, sig: str | None = None) -> int:
+    p = states_path(www)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(
+        {"v": STATE_VERSION, "sig": sig or "", "id": node_id, "state": state},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    return len(line)
+
+
+def states_compact(www: Path) -> None:
+    """同一个节点写了多次时只留最后一条。"""
+    p = states_path(www)
+    if not p.is_file():
+        return
+    last: dict = {}
+    try:
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                doc = json.loads(line)
+            except Exception:
+                continue
+            if doc.get("id"):
+                last[doc["id"]] = doc
+    except OSError:
+        return
+    if not last:
+        return
+    tmp = p.with_suffix(".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            for doc in last.values():
+                f.write(json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n")
+        tmp.replace(p)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _playable(n: dict) -> bool:
+    """虚拟节点（起点）没有对话、没有状态，不参与生成/排序。"""
+    return not (n.get("source") or {}).get("virtual")
+
+
+def node_order(graph: dict) -> list:
+    """按深度排序：父节点一定排在子节点前面。
+
+    只算「有地图」的节点：纯公共事件节点（`ceXXX`，map=0）没有地图可进，
+    生成状态必然 `no-map`，把它们一直算进 pending 会让「生成」永远跑不完。
+    （MZ 那部游戏有 20 个这种节点。）
+    """
+    nodes = [
+        n
+        for n in (graph.get("nodes") or [])
+        if _playable(n) and (n.get("source") or {}).get("map")
+    ]
+    return [n["id"] for n in sorted(nodes, key=lambda n: ((n.get("pos") or {}).get("depth", 0),
+                                                          n["id"]))]
+
+
+def node_parents(graph: dict) -> dict:
+    """每个节点选一个「父」。优先取布局里的主父（深度正好差 1 的那条边），
+    这样状态继承和画图用的是同一条父链。"""
+    nodes = graph.get("nodes") or []
+    depth = {n["id"]: (n.get("pos") or {}).get("depth", 0) for n in nodes}
+    virtual = {n["id"] for n in nodes if not _playable(n)}
+    tree: dict = {}
+    other: dict = {}
+    for e in graph.get("edges") or []:
+        if e.get("weak"):
+            # 兜底虚线（order）不参与状态推导，只用来画图
+            continue
+        a, b = e.get("from"), e.get("to")
+        if a not in depth or b not in depth:
+            continue
+        if a in virtual or b in virtual:
+            continue
+        if depth[a] >= depth[b]:
+            continue
+        if depth[b] == depth[a] + 1:
+            if b not in tree or a < tree[b]:
+                tree[b] = a
+        if b not in other or depth[a] < depth[other[b]]:
+            other[b] = a
+    out = dict(other)
+    out.update(tree)
+    return out
+
+
+# ---------------------------------------------------------------- 状态
+
+class State:
+    lock = threading.RLock()
+    game: dict | None = None      # {root, www, id, title, nodes, edges, staged, source}
+    graph: dict = {}
+    states: dict = {}             # nodeId -> 快照
+
+    @classmethod
+    def snapshot(cls) -> dict:
+        g = cls.game
+        if not g:
+            return {"hasGame": False, "hasGraph": bool(cls.graph.get("nodes"))}
+        return {
+            "hasGame": True,
+            "hasGraph": bool(cls.graph.get("nodes")),
+            "gameId": g["id"],
+            "title": g.get("title", ""),
+            "root": str(g["root"]),
+            "www": str(g["www"]),
+            "nodes": sum(1 for n in (cls.graph.get("nodes") or []) if _playable(n)),
+            "edges": len(cls.graph.get("edges") or []),
+            "staged": g.get("staged", False),
+            "stageDir": str(stage_dir(g["www"])),
+            "source": g.get("source", "parse"),
+        }
+
+
+# ---------------------------------------------------------------- 最近打开
+
+def view_path() -> Path:
+    """视图（缩放/平移）存在游戏的 www\\.stage\\view.json，跨进程/端口都能读。"""
+    g = State.game or {}
+    www = g.get("www")
+    if not www:
+        return Path()
+    return Path(www) / ".stage" / "view.json"
+
+
+def read_view() -> dict | None:
+    p = view_path()
+    if not str(p) or not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def save_view(view) -> bool:
+    p = view_path()
+    if not str(p) or not isinstance(view, dict):
+        return False
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(view, ensure_ascii=False), encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def recent_path() -> Path:
+    return data_dir() / "recent.json"
+
+
+def recent_load() -> list:
+    try:
+        doc = json.loads(recent_path().read_text(encoding="utf-8"))
+        return doc if isinstance(doc, list) else []
+    except Exception:
+        return []
+
+
+def recent_add(root: Path, www: Path, title: str) -> None:
+    items = [x for x in recent_load() if str(x.get("root", "")).lower() != str(root).lower()]
+    items.insert(0, {"root": str(root), "www": str(www), "title": title, "at": int(__import__("time").time())})
+    del items[12:]
+    try:
+        recent_path().parent.mkdir(parents=True, exist_ok=True)
+        recent_path().write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def recent_prune() -> list:
+    """丢掉已经被删掉 / 移走的游戏。"""
+    alive = []
+    for it in recent_load():
+        if resolve_game(it.get("root", "")):
+            alive.append(it)
+    return alive
+
+
+def recent_remove(root: str) -> None:
+    """把一条从最近打开里删掉（只动 recent.json，不碰游戏目录）。"""
+    root = str(root or "").strip().lower()
+    if not root:
+        return
+    items = [x for x in recent_load() if str(x.get("root", "")).strip().lower() != root]
+    try:
+        recent_path().parent.mkdir(parents=True, exist_ok=True)
+        recent_path().write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- 业务
+
+def build_graph(root: Path):
+    from . import graph as gm
+
+    g = gm.build(str(root))
+    payload = gm.to_payload(g)
+    env = {
+        "www": str(g.game.data_dir.parent),
+        "gameRoot": str(g.game.root),
+        "title": g.game.title,
+        "screen": [g.game.screen_width, g.game.screen_height],
+        "gameId": game_id(root),
+    }
+    return g, payload, env
+
+
+def pending_info() -> dict:
+    with State.lock:
+        graph, states = State.graph, State.states
+    order = node_order(graph)
+    pending = [nid for nid in order if nid not in states]
+    return {
+        "ok": True,
+        "total": len(order),
+        "done": len(order) - len(pending),
+        "pending": pending,
+        "hasBase": bool((states.get(BASE_ID) or {}).get("in")),
+    }
+
+
+def open_game(raw: str) -> dict:
+    hit = resolve_game(raw)
+    if not hit:
+        return {
+            "ok": False,
+            "error": "这个路径里没找到 www/data/System.json，不像是 RPG Maker MV 游戏",
+        }
+    root, www = hit
+    gid = game_id(root)
+    sd = stage_dir(www)
+    graph_payload = None
+    source = "parse"
+    title = root.name
+
+    bp = sd / "bundle.json"
+    mp = sd / "meta.json"
+    if bp.is_file():
+        try:
+            doc = json.loads(bp.read_text(encoding="utf-8"))
+            # 版本也必须一致：改过构图/分层后，旧缓存里的坐标就是错的
+            if (
+                doc.get("format") == BUNDLE_FORMAT
+                and doc.get("version") == BUNDLE_VERSION
+                and doc.get("gameId") == gid
+            ):
+                graph_payload = doc.get("graph") or {}
+                source = "stage"
+                title = doc.get("title") or title
+        except Exception:
+            graph_payload = None
+
+    env = {}
+    if graph_payload is None:
+        try:
+            g, graph_payload, env = build_graph(root)
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            return {"ok": False, "error": f"解析失败：{exc}"}
+        title = env.get("title") or title
+    else:
+        try:
+            env = json.loads(mp.read_text(encoding="utf-8")) if mp.is_file() else {}
+        except Exception:
+            env = {}
+
+    with State.lock:
+        State.graph = graph_payload
+        sigs = {n["id"]: node_sig(n) for n in (graph_payload.get("nodes") or [])}
+        State.states = states_load(www, sigs)
+        State.game = {
+            "root": root,
+            "www": www,
+            "id": gid,
+            "title": title or root.name,
+            "staged": bp.is_file(),
+            "source": source,
+        }
+    recent_add(root, www, title or root.name)
+
+    # 走缓存时 env 来自 meta.json，而 meta 里没有 screen（MZ 是 816×631，落到默认 624 会
+    # 让预览 iframe 尺寸差一截），退回图里记的 game.width/height。
+    screen = env.get("screen")
+    if not screen:
+        gj = (graph_payload or {}).get("game") or {}
+        if gj.get("width") and gj.get("height"):
+            screen = [gj["width"], gj["height"]]
+
+    return {
+        "ok": True,
+        "title": State.game["title"],
+        "gameId": gid,
+        "root": str(root),
+        "www": str(www),
+        "nodes": sum(1 for n in (graph_payload.get("nodes") or []) if _playable(n)),
+        "edges": len(graph_payload.get("edges") or []),
+        "staged": bp.is_file(),
+        "stageDir": str(sd),
+        "source": source,
+        "screen": screen or [816, 624],
+    }
+
+
+def write_stage() -> dict:
+    with State.lock:
+        g = State.game
+        graph_payload = State.graph
+    if not g:
+        return {"ok": False, "error": "还没有打开游戏"}
+    if not graph_payload.get("nodes"):
+        return {"ok": False, "error": "节点图是空的，没法写入"}
+
+    sd = stage_dir(g["www"])
+    try:
+        sd.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "error": f"写不进去：{exc}。\n如果游戏装在 Program Files 下，用管理员身份运行本程序再试。",
+        }
+
+    bundle = {
+        "format": BUNDLE_FORMAT,
+        "version": BUNDLE_VERSION,
+        "gameId": g["id"],
+        "title": g["title"],
+        "root": str(g["root"]),
+        "graph": graph_payload,
+    }
+    meta = {
+        "app": APP_NAME,
+        "appVersion": APP_VERSION,
+        "format": BUNDLE_FORMAT,
+        "version": BUNDLE_VERSION,
+        "gameId": g["id"],
+        "title": g["title"],
+        "root": str(g["root"]),
+        "www": str(g["www"]),
+        "nodes": sum(1 for n in (graph_payload.get("nodes") or []) if _playable(n)),
+        "edges": len(graph_payload.get("edges") or []),
+        "builtAt": __import__("time").strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        (sd / "bundle.json").write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
+        (sd / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        if DRIVER_JS.is_file():
+            shutil.copyfile(DRIVER_JS, sd / "driver.js")
+    except OSError as exc:
+        return {"ok": False, "error": f"写入失败：{exc}"}
+
+    try:
+        states_compact(www)
+    except Exception:
+        pass
+
+    total = sum(f.stat().st_size for f in sd.iterdir() if f.is_file())
+    with State.lock:
+        State.game["staged"] = True
+    return {
+        "ok": True,
+        "dir": str(sd),
+        "bytes": total,
+        "files": sorted(f.name for f in sd.iterdir() if f.is_file()),
+        "nodes": meta["nodes"],
+        "edges": meta["edges"],
+    }
+
+
+def unstage() -> dict:
+    with State.lock:
+        g = State.game
+    if not g:
+        return {"ok": False, "error": "还没有打开游戏"}
+    sd = stage_dir(g["www"])
+    if not sd.is_dir():
+        return {"ok": False, "error": "没有找到 .stage 目录"}
+    try:
+        shutil.rmtree(sd)
+    except OSError as exc:
+        return {"ok": False, "error": f"删除失败：{exc}"}
+    with State.lock:
+        State.game["staged"] = False
+        State.states = {}
+    return {"ok": True, "dir": str(sd)}
+
+
+# ---------------------------------------------------------------- HTTP
+
+class Handler(SimpleHTTPRequestHandler):
+    server_version = f"stage/{APP_VERSION}"
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: D401
+        try:
+            first = str(args[0]) if args else ""
+            if "/game/img/" in first or "/game/audio/" in first or "/game/movies/" in first:
+                return
+        except Exception:
+            pass
+        sys.stderr.write("  %s\n" % (fmt % args))
+
+    # ---- GET --------------------------------------------------------
+    def do_GET(self) -> None:
+        path = unquote(urlparse(self.path).path)
+        try:
+            if path in ("/", "/index.html"):
+                return self._file(WEB / "index.html", "text/html; charset=utf-8")
+            if path in ("/app.js", "/gen.js", "/app.css"):
+                return self._file(WEB / path.lstrip("/"))
+            if path == "/driver.js":
+                return self._file(DRIVER_JS, "application/javascript; charset=utf-8")
+            if path == "/data/graph.json":
+                return self._json(State.graph or {"nodes": [], "edges": [], "game": {}})
+            if path == "/api/ping":
+                return self._json({"ok": True, "app": APP_NAME, "version": APP_VERSION})
+            if path == "/api/state":
+                return self._json(State.snapshot())
+            if path == "/api/view":
+                return self._json({"view": read_view()})
+            if path == "/api/recent":
+                return self._json({"items": recent_prune()})
+            if path.startswith("/api/node/"):
+                return self._node(path[len("/api/node/"):])
+            if path == "/api/pending":
+                return self._json(pending_info())
+            if path.startswith("/api/gen/"):
+                return self._gen(path[len("/api/gen/"):])
+            if path == "/game/__stage.html":
+                with State.lock:
+                    g = State.game
+                return self._bytes(
+                    _stage_page(Path(g["www"]) if g else None), "text/html; charset=utf-8"
+                )
+            if path.startswith("/game/"):
+                return self._game(path[len("/game/"):])
+        except FileNotFoundError:
+            return self.send_error(404, "not found")
+        except Exception as exc:  # pragma: no cover
+            traceback.print_exc()
+            return self.send_error(500, str(exc))
+        return self.send_error(404)
+
+    def do_HEAD(self) -> None:
+        path = unquote(urlparse(self.path).path)
+        target = None
+        if path.startswith("/game/") and State.game:
+            base = Path(State.game["www"]).resolve()
+            t = (base / path[len("/game/"):]).resolve()
+            if str(t).startswith(str(base)) and t.is_file():
+                target = t
+        if target is None:
+            return self.send_error(404)
+        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(target.stat().st_size))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+
+    # ---- POST -------------------------------------------------------
+    def do_POST(self) -> None:
+        path = unquote(urlparse(self.path).path)
+        try:
+            if path == "/api/open":
+                body = self._body_json()
+                return self._json(open_game(body.get("path", "")))
+            if path == "/api/state":
+                body = self._body_json()
+                nid = str(body.get("id") or "")
+                st = body.get("state")
+                # 节点状态形如 {"in": 入口快照, "out": 出口快照}；
+                # 基准状态只有一个，两边都填同一份
+                if isinstance(st, dict) and not (st.get("in") or st.get("out")):
+                    st = {"in": st, "out": st}
+                if not nid or not isinstance(st, dict) or not st.get("in"):
+                    return self._json({"ok": False, "error": "bad payload"}, status=400)
+                with State.lock:
+                    g = State.game
+                    graph = State.graph
+                if not g:
+                    return self._json({"ok": False, "error": "没有打开游戏"}, status=400)
+                sig = ""
+                for n in (graph or {}).get("nodes") or []:
+                    if n.get("id") == nid:
+                        sig = node_sig(n)
+                        break
+                try:
+                    n = states_append(g["www"], nid, st, sig)
+                except OSError as exc:
+                    return self._json({"ok": False, "error": str(exc)}, status=500)
+                with State.lock:
+                    State.states[nid] = st
+                return self._json({"ok": True, "id": nid, "bytes": n, "done": len(State.states)})
+            if path == "/api/log":
+                body = self._body_json()
+                with State.lock:
+                    g = State.game
+                if g:
+                    try:
+                        p = stage_dir(g["www"]) / "gen.log"
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        with open(p, "a", encoding="utf-8") as f:
+                            f.write(json.dumps(body, ensure_ascii=False) + "\n")
+                    except OSError:
+                        pass
+                return self._json({"ok": True})
+            if path == "/api/englog":
+                # 引擎自己喷的错：缺素材、坏指令、插件异常。攒成 engine.log 方便事后看。
+                body = self._body_json()
+                items = body.get("items") or []
+                with State.lock:
+                    g = State.game
+                if g and items:
+                    try:
+                        p = stage_dir(g["www"]) / "engine.log"
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            if p.is_file() and p.stat().st_size > 2 * 1024 * 1024:
+                                p.replace(p.with_suffix(".log.1"))
+                        except OSError:
+                            pass
+                        node = str(body.get("node") or "")
+                        with open(p, "a", encoding="utf-8") as f:
+                            for it in items[:200]:
+                                if not isinstance(it, dict):
+                                    continue
+                                f.write(
+                                    json.dumps(
+                                        {
+                                            "node": node,
+                                            "where": it.get("where"),
+                                            "msg": str(it.get("msg"))[:300],
+                                            "n": it.get("n") or 1,
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n"
+                                )
+                    except OSError:
+                        pass
+                return self._json({"ok": True, "count": len(items)})
+            if path == "/api/englog/clear":
+                with State.lock:
+                    g = State.game
+                if g:
+                    try:
+                        p = stage_dir(g["www"]) / "engine.log"
+                        if p.is_file():
+                            p.unlink()
+                    except OSError:
+                        pass
+                return self._json({"ok": True})
+            if path == "/api/stage":
+                return self._json(write_stage())
+            if path == "/api/recent/remove":
+                body = self._body_json()
+                recent_remove(str(body.get("root") or ""))
+                return self._json({"ok": True, "items": recent_prune()})
+            if path == "/api/view":
+                body = self._body_json()
+                return self._json({"ok": save_view(body.get("view"))})
+            if path == "/api/close":
+                with State.lock:
+                    State.game = None
+                    State.graph = {}
+                    State.states = {}
+                return self._json({"ok": True})
+            if path == "/api/unstage":
+                return self._json(unstage())
+        except Exception as exc:  # pragma: no cover
+            traceback.print_exc()
+            return self._json({"ok": False, "error": str(exc)}, status=500)
+        return self.send_error(404)
+
+    def _body_json(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        if not raw:
+            return {}
+        try:
+            doc = json.loads(raw.decode("utf-8-sig"))
+            return doc if isinstance(doc, dict) else {}
+        except Exception:
+            return {}
+
+    # ---- 基础 --------------------------------------------------------
+    def _node(self, node_id: str) -> None:
+        for n in State.graph.get("nodes", []):
+            if n["id"] == node_id:
+                out = dict(n)
+                st = State.states.get(node_id)
+                if st:
+                    # 预览用入口快照：节点起点那一刻的世界
+                    out["state"] = st.get("in") or st
+                return self._json(out)
+        return self.send_error(404, "node not found")
+
+    def _gen(self, node_id: str) -> None:
+        with State.lock:
+            graph, states, g = State.graph, State.states, State.game
+        if not g:
+            return self._json({"ok": False, "error": "没有打开游戏"}, status=400)
+        node = next((n for n in (graph.get("nodes") or []) if n["id"] == node_id), None)
+        if node is None:
+            return self._json({"ok": False, "error": "没有这个节点"}, status=404)
+        if not _playable(node):
+            return self._json({"ok": False, "error": "这是虚拟起点，不能生成"}, status=400)
+        pid = node_parents(graph).get(node_id)
+        if pid:
+            ps = states.get(pid)
+            # 父节点的出口状态 = 这个节点的起点
+            pstate = (ps or {}).get("out")
+            if pstate is None:
+                return self._json({"ok": False, "error": "父节点还没生成", "need": pid})
+        else:
+            # 深度 0 的节点从「新游戏 + 起始地图」那份基准状态出发
+            base = states.get(BASE_ID) or {}
+            pstate = base.get("in") or base.get("out")
+            if not pstate:
+                return self._json({"ok": False, "error": "先要基准状态", "need": BASE_ID})
+        return self._json({"ok": True, "node": node, "parent": pid, "parentState": pstate})
+
+    def _game(self, rel: str) -> None:
+        if not State.game:
+            return self.send_error(404, "还没有打开游戏")
+        base = Path(State.game["www"]).resolve()
+        target = (base / rel).resolve()
+        if not str(target).startswith(str(base)):
+            return self.send_error(403)
+        return self._file(target)
+
+    def _file(self, path: Path, ctype: str | None = None) -> None:
+        path = Path(path)
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        data = path.read_bytes()
+        if ctype is None:
+            ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype == "application/javascript":
+                ctype += "; charset=utf-8"
+        return self._bytes(data, ctype)
+
+    def _json(self, obj, status: int = 200) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        return self._bytes(body, "application/json; charset=utf-8", status)
+
+    def _bytes(self, data: bytes, ctype: str, status: int = 200) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def serve(port: int, open_browser: bool = True, initial: str | None = None) -> None:
+    if initial:
+        try:
+            res = open_game(initial)
+            if not res.get("ok"):
+                print("  ! " + res.get("error", "打开失败"))
+        except Exception:
+            traceback.print_exc()
+
+    httpd = None
+    for p in range(port, port + 60):
+        try:
+            httpd = ThreadingHTTPServer(("127.0.0.1", p), Handler)
+            port = p
+            break
+        except OSError:
+            continue
+    if httpd is None:
+        raise SystemExit("没有可用端口")
+
+    snap = State.snapshot()
+    print(f"  {APP_NAME} {APP_VERSION}")
+    if snap.get("hasGame"):
+        print(f"  游戏：{snap['title']} · {snap['nodes']} 节点 · {snap['www']}")
+    print(f"  STAGE_URL=http://127.0.0.1:{port}/", flush=True)
+
+    if open_browser:
+        url = f"http://127.0.0.1:{port}/"
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n  已停止")
+    finally:
+        httpd.server_close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    ap = argparse.ArgumentParser(prog="stage")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--no-open", action="store_true")
+    ap.add_argument("--open", default="", help="启动时直接打开这个游戏路径")
+    args = ap.parse_args(argv)
+
+    serve(args.port, not args.no_open, args.open or None)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

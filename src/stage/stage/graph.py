@@ -1,0 +1,1124 @@
+"""把执行单元切成节点，并连成有向图。
+
+节点 = 一段连续对话（默认 8~14 句），切分依据：
+  * 分支路径变化
+  * 作者写的 ★ / 〇 / 《 场景标记
+  * 场所移动 / 淡出 这类硬转场
+  * 长度上限
+
+边 = 控制流：
+  * 同一条分支内的顺序
+  * 分支点 → 各分支入口（边上写条件/选项）
+  * 事件页 i → 页 i+1（边上写页条件）
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from rpgcg import detect as detect_mod
+from rpgcg import extract as extract_mod
+from rpgcg import loaders
+from rpgcg.model import GameData, Line
+from rpgcg.simulate import Interpreter
+
+MAX_LINES_PER_NODE = 14
+MIN_LINES_PER_NODE = 2
+
+_SCENE_MARK = re.compile(r"^[★☆〇○●◎《【\[]")
+
+
+# --------------------------------------------------------------------------- 模型
+
+
+@dataclass
+class Node:
+    id: str
+    unit: str  # 所属执行单元
+    order: int  # 单元内顺序
+    branch: list[str] = field(default_factory=list)
+    lines: list[Line] = field(default_factory=list)
+    cgs: list[str] = field(default_factory=list)
+    ce: list[str] = field(default_factory=list)
+    title: str = ""
+    kind: str = "scene"
+    source: dict = field(default_factory=dict)
+    # 内容重复的节点：同一组只画一张卡（代表节点 group=[全部 id]），
+    # 其它成员 hidden=True、rep=代表 id。数据仍然保留，因为每处的坐标不同，
+    # 都要能单独回放（卡片下方的下拉列表就是选这个）。
+    hidden: bool = False
+    rep: str = ""
+    group: list[str] = field(default_factory=list)
+
+    @property
+    def text(self) -> str:
+        return "\n".join("".join(ln.text) for ln in self.lines if ln.text)
+
+    @property
+    def first_text(self) -> str:
+        for ln in self.lines:
+            t = "".join(ln.text).strip()
+            if t:
+                return t
+        return ""
+
+    def to_dict(self) -> dict:
+        d = {
+            "id": self.id,
+            "unit": self.unit,
+            "order": self.order,
+            "branch": list(self.branch),
+            "title": self.title,
+            "kind": self.kind,
+            "cgs": list(self.cgs),
+            "ce": list(self.ce),
+            "source": dict(self.source),
+            "firstText": self.first_text,
+            "lineCount": len(self.lines),
+            "lines": [
+                {
+                    # cmd 是这条对话在「执行单元指令表」里的下标（101 的位置），
+                    # dp 是它套了几层公共事件（117 inline 的深度）。
+                    # 引擎回放时靠这两个数认出「面板上的第 n 句」到底是哪条指令：
+                    # 条件分支/选项会把没走到的句子也算进 lines，靠序号对不上。
+                    "cmd": ln.src.get("cmd"),
+                    "dp": len(ln.src.get("ce") or []),
+                    "t": list(ln.text),
+                    "c": list(ln.comments),
+                    "b": list(ln.branch),
+                    "p": [p.to_dict() for p in ln.pics],
+                    "balloon": list(ln.balloon),
+                }
+                for ln in self.lines
+            ],
+        }
+        if self.hidden:
+            d["hidden"] = True
+            d["rep"] = self.rep
+        if self.group:
+            d["group"] = list(self.group)
+        return d
+
+
+@dataclass
+class Graph:
+    game: GameData
+    nodes: list[Node] = field(default_factory=list)
+    edges: list[dict] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- 切分
+
+
+def _split_unit(
+    unit_key: str,
+    ctx: dict,
+    lines: list[Line],
+    entry: dict | None = None,
+    cmds: list[dict] | None = None,
+) -> list[Node]:
+    """一个执行单元（地图/事件/页）= 一个节点。
+
+    以前按 14 句硬切，切点会落在句子中间，于是：
+      * 回放到末尾会多播一句（下一节点的第一句），看起来像是重复；
+      * 子节点要从第 0 条重跑前缀，而父快照里父段已经跑过了，
+        相对的移动路线（205）就被叠加执行，NPC 一遍遍走到地图边界。
+    整页一个节点之后，节点边界就是作者自己的边界，这两个问题一起消失。
+    代价是一个节点可能很长（这个游戏最长 87 句），用场景标记当标题。
+    """
+    if not lines:
+        return []
+    node = Node(
+        id=unit_key,
+        unit=unit_key,
+        order=0,
+        branch=[],
+        lines=list(lines),
+        source=_source_of(ctx, lines, entry, cmds),
+    )
+    _refresh(node)
+    return [node]
+
+
+_DIR_DX = {1: -1, 2: 0, 3: 1, 4: -1, 6: 1, 7: -1, 8: 0, 9: 1}
+_DIR_DY = {1: 1, 2: 1, 3: 1, 4: 0, 6: 0, 7: -1, 8: -1, 9: -1}
+
+
+def _first_message_at(cmds: list[dict]) -> int:
+    for i, c in enumerate(cmds or []):
+        if int(c.get("code", 0)) == 101:
+            return i
+    return len(cmds or [])
+
+
+def _landing(ctx: dict, cmds: list[dict] | None, entry: dict | None):
+    """这一页开始播放时，玩家应该站在哪。
+
+    返回 (px, py, anchor, why)：
+      * px/py 不是 None → 精确落点（201 传送点 / 每图进图落点）
+      * anchor 不是 None 且 px/py 是 None → 「大致应该在这附近」，
+        由引擎自己去挑最近能站的格子（NPC 脚下不一定能站）
+    """
+    try:
+        map_id = int(ctx.get("map") or 0)
+    except (TypeError, ValueError):
+        map_id = 0
+
+    # 1) 第一句对话之前就 201 把自己传送到这张图：用作者写的坐标
+    head = (cmds or [])[:_first_message_at(cmds)]
+    for c in head:
+        if int(c.get("code", 0)) != 201:
+            continue
+        p = c.get("parameters") or []
+        try:
+            if len(p) >= 4 and int(p[0]) == 0 and int(p[1]) == map_id:
+                return int(p[2]), int(p[3]), None, "transfer"
+        except (TypeError, ValueError):
+            continue
+
+    # 2) 事件页：走到事件格上（玩家触碰）或站到事件正前方（决定键触发）
+    trig = int(ctx.get("trigger") or 0)
+    ex, ey = ctx.get("evx"), ctx.get("evy")
+    if ex is not None and ey is not None:
+        try:
+            ex, ey = int(ex), int(ey)
+        except (TypeError, ValueError):
+            ex = ey = None
+    if ex is not None and not (ex == 0 and ey == 0) and trig in (0, 1, 2):
+        if trig == 1:
+            # 隐形踩点格站上去；有立绘的 NPC 站它正前方（朝向由引擎按候选规则挑）
+            return None, None, [ex, ey], ("touch-front" if ctx.get("hasSprite") else "touch")
+        d = int(ctx.get("evdir") or 2)
+        return None, None, [ex + _DIR_DX.get(d, 0), ey + _DIR_DY.get(d, 1)], "front"
+
+    # 3) 自动/并行（控制器事件）或事件在 (0,0)：沿用「这张图第一次被走进去」的落点
+    if entry:
+        e = entry.get(map_id)
+        if e and e[0] is not None:
+            return int(e[0]), int(e[1]), [int(e[0]), int(e[1])], "entry"
+    return None, None, None, "none"
+
+
+def _cmd_targets(game: GameData, cmds: list[dict], seen: set[int] | None = None) -> list[int]:
+    """一页里 205（设置移动路线）的目标事件号，公共事件跟着内联展开。
+
+    205 的参数：p[0] < 0 = 玩家，0 = 本事件，> 0 = 指定事件。
+    """
+    out: list[int] = []
+    seen = seen if seen is not None else set()
+    for c in cmds or []:
+        code = int(c.get("code", 0))
+        p = c.get("parameters") or []
+        if code == 205:
+            if not p:
+                continue
+            try:
+                tid = int(p[0])
+            except (TypeError, ValueError):
+                continue
+            if tid > 0:
+                out.append(tid)
+        elif code == 117:
+            if not p:
+                continue
+            try:
+                cid = int(p[0])
+            except (TypeError, ValueError):
+                continue
+            if cid in seen:
+                continue
+            seen.add(cid)
+            ce = game.common_events.get(cid)
+            if ce:
+                out.extend(_cmd_targets(game, ce.get("list") or [], seen))
+    return out
+
+
+def _face_hint(game: GameData, ctx: dict, cmds: list[dict]) -> int:
+    """隐形踩点格该朝哪：指向这一页移动路线「在操作的那个人」。
+
+    3-5-1 那四个踩点事件的页朝向一律是「下」，可它们分列大叔上下两侧：
+    站在下面那两格时按页朝向就是背对大叔，开场那句 `move forward` 还会把人
+    往反方向带走两格。作者自己在 ev42 那页写了「把玩家转成朝上」，说明意图
+    就是「先面朝场景主体再开始」——这里按同一意图推出来。
+
+    只给 land == "touch"（隐形踩点格）用；返回 0 表示推不出来。
+    """
+    targets = _cmd_targets(game, cmds)
+    if not targets:
+        return 0
+    # 出现次数多的更可信：同一个人往往被连着操作好几次（变速、走路）
+    best = max(set(targets), key=lambda t: (targets.count(t), -t))
+    if best == int(ctx.get("event") or 0):
+        return 0
+    try:
+        ex, ey = int(ctx.get("evx")), int(ctx.get("evy"))
+    except (TypeError, ValueError):
+        return 0
+    m = game.maps.get(int(ctx.get("map") or 0)) or {}
+    ev = None
+    for e in m.get("events") or []:
+        if e and int(e.get("id") or 0) == best:
+            ev = e
+            break
+    if not ev:
+        return 0
+    dx = int(ev.get("x") or 0) - ex
+    dy = int(ev.get("y") or 0) - ey
+    if dx == 0 and dy == 0:
+        return 0
+    if abs(dy) >= abs(dx):
+        return 2 if dy > 0 else 8
+    return 6 if dx > 0 else 4
+
+
+def _source_of(
+    ctx: dict,
+    lines: list[Line],
+    entry: dict | None = None,
+    cmds: list[dict] | None = None,
+) -> dict:
+    """来源信息。
+
+    src.map 必须是「事件指令所在的地图」——回放时要拿它去取 $dataMap.events[id].pages[页]，
+    取错地图就是 no-page。
+
+    落点按**节点**算，不再是「一张图一个点」（那会让同一张图的几十个节点全站在
+    地图入口）：玩家触碰的页站事件格上，决定键的页站事件正前方，自动/并行页才回退到
+    进图落点；页里自己写了 201 的用 201 的坐标。
+    """
+    src = dict(ctx)
+    src["startCmd"] = 0
+    px, py, anchor, why = _landing(ctx, cmds, entry)
+    if px is not None:
+        src["px"], src["py"] = px, py
+    else:
+        src.pop("px", None)
+        src.pop("py", None)
+    src["anchor"] = anchor
+    src["land"] = why
+    ces: list[str] = []
+    for ln in lines:
+        for ce in ln.src.get("ce") or []:
+            if ce and ce not in ces:
+                ces.append(ce)
+    src["ce"] = ces
+    return src
+
+
+def _map_entries(game: GameData) -> dict[int, tuple[int, int, int]]:
+    """从起始地图出发，沿「场所移动」推一遍：每张地图第一次是被从哪里放进去的。
+
+    这游戏没有单独的转移表，但 201 指令链就是玩家真实走过的路线：
+    System.json 指定起点 → 每张地图上最早的一条出图传送 → 目标地图的落点。
+    """
+    start_map = int(game.system.get("startMapId") or 0)
+    start_x = int(game.system.get("startX") or 0)
+    start_y = int(game.system.get("startY") or 0)
+    entry: dict[int, tuple[int, int, int]] = {}
+    if start_map:
+        entry[start_map] = (start_x, start_y, -1)
+
+    # 收集所有出图传送：(from, to, x, y, 排序键)
+    edges: list[tuple[int, int, int, int, tuple]] = []
+    for mid in sorted(game.maps):
+        for ev in game.maps[mid].get("events") or []:
+            if not ev:
+                continue
+            for pi, pg in enumerate(ev.get("pages") or []):
+                for cmd in pg.get("list") or []:
+                    if int(cmd.get("code", 0)) != 201:
+                        continue
+                    p = cmd.get("parameters") or []
+                    if len(p) < 4 or int(p[0]) != 0:
+                        continue
+                    edges.append(
+                        (mid, int(p[1]), int(p[2]), int(p[3]),
+                         (mid, ev.get("id") or 0, pi))
+                    )
+    edges.sort(key=lambda e: e[4])
+
+    # BFS：每张图取「最早能到达它的那条传送」
+    from collections import deque
+
+    q = deque([start_map])
+    seen = {start_map}
+    while q:
+        cur = q.popleft()
+        for frm, to, x, y, _k in edges:
+            if frm != cur or to in seen:
+                continue
+            seen.add(to)
+            entry[to] = (x, y, cur)
+            q.append(to)
+    return entry
+
+
+def _is_boundary(cur: list[Line], ln: Line) -> bool:
+    # 分支变了 → 断
+    if list(ln.branch) != list(cur[-1].branch):
+        return True
+    # 硬转场 → 断
+    if ln.hard_break_before:
+        return True
+    # 作者写了场景标题 → 断（但要够长，别把一句旁白切成两半）
+    for c in ln.comments:
+        if _SCENE_MARK.match(c) and len(cur) >= MIN_LINES_PER_NODE:
+            return True
+    return False
+
+
+def _mergeable(prev: Node, cur: list[Line], branch: list[str]) -> bool:
+    return (
+        not cur
+        and prev.branch == branch
+        and len(prev.lines) + len(cur) <= MAX_LINES_PER_NODE
+    )
+
+
+def _refresh(node: Node) -> None:
+    cgs: list[str] = []
+    ces: list[str] = []
+    for ln in node.lines:
+        for p in ln.pics:
+            if p.name and p.name not in cgs:
+                cgs.append(p.name)
+        for c in ln.src.get("ce") or []:
+            if c not in ces:
+                ces.append(c)
+    node.cgs = cgs
+    node.ce = ces
+    node.kind = "scene" if cgs else "talk"
+    node.title = _title(node)
+
+
+def _title(node: Node) -> str:
+    for ln in node.lines[:2]:
+        for c in ln.comments:
+            if _SCENE_MARK.match(c):
+                return _clean(c)
+    if node.ce:
+        return _clean(node.ce[-1])
+    src = node.source
+    name = (src.get("eventName") or "").strip()
+    if name and name not in ("事件", "EV", "event") and not re.fullmatch(r"事件\s*\d+", name):
+        return _clean(name)
+    if node.cgs:
+        return _clean(re.sub(r"^\d+[_\-\s]*", "", node.cgs[0]))
+    text = node.first_text
+    if text:
+        t = re.sub(r"^[^\w\u3040-\u30ff\u4e00-\u9fff]+", "", text)
+        return t[:16] + ("…" if len(t) > 16 else "")
+    return f"节点{node.order}"
+
+
+def _clean(text: str) -> str:
+    for ch in "★☆〇○●◎《》【】[]":
+        text = text.replace(ch, "")
+    text = text.strip(" 　:：-—·")
+    text = re.sub(r"\s+", " ", text)
+    return text.rstrip("。、，！？!?…♡~～\"'”’』」")[:50] or "未命名"
+
+
+# --------------------------------------------------------------------------- 连边
+
+
+def _build_edges(graph: Graph) -> None:
+    by_unit: dict[str, list[Node]] = {}
+    for n in graph.nodes:
+        by_unit.setdefault(n.unit, []).append(n)
+
+    edges: list[dict] = []
+    for unit, nodes in by_unit.items():
+        nodes.sort(key=lambda n: n.order)
+        last_at_path: dict[tuple, Node] = {}
+        for node in nodes:
+            path = tuple(node.branch)
+            # 1) 同路径顺序边
+            prev_same = last_at_path.get(path)
+            if prev_same is not None and prev_same is not node:
+                edges.append({"from": prev_same.id, "to": node.id, "kind": "next", "label": ""})
+            else:
+                # 2) 分支入口：找最长前缀（只找严格前缀 —— 整条路径已经在上面
+                # 的「同路径顺序边」里处理过了；从 len-1 起找，分支的第一个节点
+                # 才会连到选项点，否则每个分支入口都会变成孤立节点）
+                parent = None
+                for k in range(len(path) - 1, -1, -1):
+                    p = path[:k]
+                    cand = last_at_path.get(p)
+                    if cand is not None:
+                        parent = (p, cand)
+                        break
+                if parent is not None:
+                    p, cand = parent
+                    label = path[len(p)] if len(path) > len(p) else ""
+                    edges.append(
+                        {"from": cand.id, "to": node.id, "kind": "branch", "label": label}
+                    )
+            last_at_path[path] = node
+
+    graph.edges = edges
+
+
+def _reaches(graph: Graph, src: str, dst: str) -> bool:
+    """src 能否沿现有边走到 dst（用来自检新加的一条边会不会成环）。"""
+    if src == dst:
+        return True
+    adj: dict[str, list[str]] = {}
+    for e in graph.edges:
+        adj.setdefault(e["from"], []).append(e["to"])
+    stack = [src]
+    seen = {src}
+    while stack:
+        v = stack.pop()
+        for w in adj.get(v, ()):
+            if w == dst:
+                return True
+            if w not in seen:
+                seen.add(w)
+                stack.append(w)
+    return False
+
+
+START_ID = "__start__"
+
+
+def _dup_key(n: Node):
+    """「内容完全一样」的指纹：对话正文 + 注释 + CG + 页条件。"""
+    cond = (n.source or {}).get("conditions") or {}
+    return (
+        tuple(tuple(ln.text) for ln in n.lines),
+        tuple(tuple(ln.comments) for ln in n.lines),
+        tuple(n.cgs),
+        (
+            bool(cond.get("switch1Valid")), cond.get("switch1Id") or 0,
+            bool(cond.get("switch2Valid")), cond.get("switch2Id") or 0,
+            bool(cond.get("selfSwitchValid")), cond.get("selfSwitchCh") or "",
+        ),
+    )
+
+
+def _merge_duplicates(graph: Graph) -> None:
+    """内容一样的多个节点合成「一张卡 + 下拉选位置」。
+
+    作者会把同一个事件复制到地图上好几个格子（街头遭遇、市民），
+    每份是独立的 event、坐标不同，所以数据不能删——删了就没法在那些位置回放。
+    这里只给它们分组：代表节点 group=[全部 id]，其余 hidden=True + rep=代表 id。
+    前端只画代表卡，卡下方的下拉列表选具体哪一处。
+    """
+    groups: dict[tuple, list[Node]] = {}
+    for n in graph.nodes:
+        groups.setdefault(_dup_key(n), []).append(n)
+
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        # 同一个执行单元里的两页内容一样也不合并：它们是同一事件的先后页
+        if len({m.unit for m in members}) != len(members):
+            continue
+        members.sort(key=lambda n: (
+            (n.source or {}).get("map") or 0,
+            (n.source or {}).get("event") or 0,
+            (n.source or {}).get("page") or 0,
+        ))
+        rep = members[0]
+        rep.group = [m.id for m in members]
+        for m in members[1:]:
+            m.hidden = True
+            m.rep = rep.id
+
+
+def _remap_edges(graph: Graph) -> None:
+    """合并重复节点之后，把边的端点改到代表节点，去掉自环和重复边。
+
+    6 个僵尸变体各自连了同一条边，合并后就成了 6 条一模一样的边；
+    `node_parents()`、图上绘制、导出都要用干净的那一份。
+    """
+    rep = {n.id: (n.rep or n.id) for n in graph.nodes}
+    out: list[dict] = []
+    seen: set = set()
+    for e in graph.edges:
+        a = rep.get(e["from"], e["from"])
+        b = rep.get(e["to"], e["to"])
+        if a == b:
+            continue
+        key = (a, b, e["kind"], e.get("label") or "")
+        if key in seen:
+            continue
+        seen.add(key)
+        d = dict(e)
+        d["from"], d["to"] = a, b
+        out.append(d)
+    graph.edges = out
+
+
+def _add_start_node(graph: Graph) -> None:
+    """没有前置的节点统一挂到一个虚拟「起点」上。
+
+    以前用 `_build_order_edges` 按（地图,事件,页）把无前置节点串成一条虚线链，
+    于是 8 个「市民」被硬连成 102→103→…→108 并推到图的最末端，看起来像主线。
+    那条链是假的：这些页没有页条件、也不在任何页链里，就是「走上去就触发」。
+
+    现在改成：加一个不可播的虚拟节点 `__start__`（起点），
+    虚线连到所有（按代表节点算）没有真实入边的节点。图里只有一个起点，
+    但这些节点之间**没有**任何顺序关系。
+    """
+    rep_of = {n.id: (n.rep or n.id) for n in graph.nodes}
+    incoming = {rep_of.get(e["to"], e["to"]) for e in graph.edges}
+
+    roots = [n for n in graph.nodes if not n.hidden and n.id not in incoming]
+    if not roots:
+        return
+
+    roots.sort(key=lambda n: (
+        (n.source or {}).get("map") or 0,
+        (n.source or {}).get("event") or 0,
+        (n.source or {}).get("page") or 0,
+    ))
+    start = Node(
+        id=START_ID,
+        unit=START_ID,
+        order=-1,
+        lines=[],
+        title="起点",
+        kind="start",
+        source={"virtual": True, "map": 0, "page": 0},
+    )
+    for n in roots:
+        graph.edges.append(
+            {"from": START_ID, "to": n.id, "kind": "entry", "label": "独立入口（无前置）"}
+        )
+    graph.nodes.append(start)
+
+
+def _build_switch_edges(graph: Graph, unit_info) -> None:
+    """A 打开开关 S，B 的某页要求 S 开启 → A 末节点 → B 首节点。
+
+    这是这个游戏真正的推进关系（作者用开关当章节锁）。
+
+    关键：开关也可能是**没有台词的页**打开的（地图上的踩点格 → 调公共事件 →
+    设开关）。这种页不构成节点，边就断了（`m3e35p4` 只剩「起点」就是这个原因）。
+    所以这里做「穿透」：设置者没有台词，就沿它自己的 needs 继续往上找，
+    最多 MAX_HOPS 跳，连到第一个有台词的节点。
+    """
+    MAX_HOPS = 4
+    by_unit: dict[str, Node] = {}
+    for n in graph.nodes:
+        by_unit[n.unit] = n
+
+    setters: dict[int, list[tuple[int, str]]] = {}
+    needs_of: dict[str, list[int]] = {}
+    for unit_key, ctx, _lines, on, _cmds in unit_info:
+        order = (ctx.get("map") or 0) * 100000 + (ctx.get("event") or 0) * 100 + (ctx.get("page") or 0)
+        needs_of[unit_key] = list(ctx.get("needs") or [])
+        for sw in on:
+            setters.setdefault(sw, []).append((order, unit_key))
+
+    def resolve(sw: int, hops: int, seen: set, chain: list[str]) -> list[tuple[str, int, list[str]]]:
+        """打开 sw 的**有台词**单元 [(unit, 穿透了几跳, 途经的无台词页)]。"""
+        out: list[tuple[str, int, list[str]]] = []
+        for _o, u in sorted(set(setters.get(sw, [])))[-2:]:
+            if u in seen:
+                continue
+            if u in by_unit:
+                out.append((u, hops, list(chain)))
+            elif hops < MAX_HOPS:
+                seen.add(u)
+                chain.append(u)
+                for sw2 in needs_of.get(u, []):
+                    out.extend(resolve(sw2, hops + 1, seen, chain))
+                chain.pop()
+        return out
+
+    def add_edge(src_node: Node, target: Node, sw: int, hops: int) -> None:
+        if src_node is target:
+            return
+        if _reaches(graph, target.id, src_node.id):
+            return
+        for e in graph.edges:
+            if e["from"] == src_node.id and e["to"] == target.id:
+                return
+        graph.edges.append({
+            "from": src_node.id,
+            "to": target.id,
+            "kind": "switch",
+            "label": f"开关{sw}开启" + (f"（经 {hops} 跳无台词页）" if hops else ""),
+        })
+
+    for unit_key, ctx, _lines, _on, _cmds in unit_info:
+        target = by_unit.get(unit_key)
+        if target is None:
+            continue
+        for sw in needs_of.get(unit_key, []):
+            for src_unit, hops, chain in resolve(sw, 0, {unit_key}, []):
+                src_node = by_unit.get(src_unit)
+                if src_node is None:
+                    continue
+                add_edge(src_node, target, sw, hops)
+                # 途经的无台词页：生成状态时要在本页之前先跑一遍，
+                # 否则 CE 里的 205 移动路线不会执行，NPC 站错位置。
+                if chain and not target.source.get("pre"):
+                    units = []
+                    for u in reversed(chain):          # 根头的先跑
+                        m = re.fullmatch(r"m(\d+)e(\d+)p(\d+)", u)
+                        if m:
+                            units.append([int(m.group(1)), int(m.group(2)), int(m.group(3))])
+                    if units:
+                        target.source["pre"] = units
+
+
+def _build_page_edges(graph: Graph) -> None:
+    """同一事件的页 i 末节点 → 页 i+1 首节点（带页条件）。"""
+    by_page: dict[tuple, list[Node]] = {}
+    for n in graph.nodes:
+        src = n.source
+        if not src.get("map") or src.get("event") is None:
+            continue
+        by_page.setdefault((src["map"], src["event"], src.get("page")), []).append(n)
+
+    for (map_id, ev_id, page), nodes in by_page.items():
+        nxt = by_page.get((map_id, ev_id, page + 1))
+        if not nxt:
+            continue
+        a = sorted(nodes, key=lambda n: n.order)[-1]
+        b = sorted(nxt, key=lambda n: n.order)[0]
+        graph.edges.append(
+            {"from": a.id, "to": b.id, "kind": "page", "label": f"页条件满足 → 第{page + 2}页"}
+        )
+
+
+# --------------------------------------------------------------------------- 分层
+
+
+def _scc(ids: list[str], adj: dict[str, list[str]]) -> list[list[str]]:
+    """强连通分量（Kosaraju，迭代写，不爆栈）。"""
+    visited: set[str] = set()
+    post: list[str] = []
+    for root in ids:
+        if root in visited:
+            continue
+        visited.add(root)
+        stack: list[tuple[str, int]] = [(root, 0)]
+        while stack:
+            v, i = stack[-1]
+            if i < len(adj[v]):
+                stack[-1] = (v, i + 1)
+                w = adj[v][i]
+                if w not in visited:
+                    visited.add(w)
+                    stack.append((w, 0))
+            else:
+                post.append(v)
+                stack.pop()
+
+    radj: dict[str, list[str]] = {v: [] for v in ids}
+    for v in ids:
+        for w in adj[v]:
+            radj[w].append(v)
+
+    comps: list[list[str]] = []
+    seen: set[str] = set()
+    for root in reversed(post):
+        if root in seen:
+            continue
+        seen.add(root)
+        comp: list[str] = []
+        stack = [root]
+        while stack:
+            v = stack.pop()
+            comp.append(v)
+            for w in radj[v]:
+                if w not in seen:
+                    seen.add(w)
+                    stack.append(w)
+        comps.append(comp)
+    return comps
+
+
+def _longest_path(cadj: dict[int, list[int]]) -> dict[int, int]:
+    """缩点后的 DAG 上取最长路：边 u→v 保证 depth[v] = max(depth[u]+1)。"""
+    from collections import deque
+
+    indeg = {c: 0 for c in cadj}
+    for c, outs in cadj.items():
+        for d in outs:
+            indeg[d] += 1
+    depth = {c: 0 for c in cadj}
+    q = deque([c for c, d in indeg.items() if d == 0])
+    while q:
+        c = q.popleft()
+        for d in cadj[c]:
+            if depth[d] < depth[c] + 1:
+                depth[d] = depth[c] + 1
+            indeg[d] -= 1
+            if indeg[d] == 0:
+                q.append(d)
+    return depth
+
+
+def _ranks(graph: Graph) -> dict[str, int]:
+    """构图阶段的最长路深度，只用来决定「谁当主父」，不参与最终布局。"""
+    ids = [n.id for n in graph.nodes]
+    adj: dict[str, list[str]] = {i: [] for i in ids}
+    for e in graph.edges:
+        a, b = e.get("from"), e.get("to")
+        if a in adj and b in adj:
+            adj[a].append(b)
+    comps = _scc(ids, adj)
+    cid: dict[str, int] = {nid: c for c, members in enumerate(comps) for nid in members}
+    cadj: dict[int, list[int]] = {c: [] for c in range(len(comps))}
+    for a in ids:
+        for b in adj[a]:
+            ca, cb = cid[a], cid[b]
+            if ca != cb and cb not in cadj[ca]:
+                cadj[ca].append(cb)
+    cdepth = _longest_path(cadj)
+    return {nid: cdepth[cid[nid]] for nid in ids}
+
+
+def _node_key(n: Node) -> tuple:
+    s = n.source or {}
+    return (s.get("map") or 0, s.get("event") or 0, s.get("page") or 0, n.id)
+
+
+def _tree_parents(graph: Graph, ranks: dict[str, int]) -> dict[str, str]:
+    """给每个节点选一个「主父」——只用来定位，边上仍然是全部关系。
+
+    优先级：开关（绿）> 页（紫）。
+      * 同一个开关被多个父打开（OR）→ 取**最浅**的（最早能走到）
+      * 多个不同开关（AND）→ 取**最深**的（最后一道门）
+      * 平手按 (地图,事件,页) 稳定排序
+    只接受 `ranks[父] < ranks[子]` 的候选，保证不会成环。
+    """
+    by = {n.id: n for n in graph.nodes}
+    greens: dict[str, list[tuple[int, str]]] = {}
+    pages: dict[str, list[str]] = {}
+    entries: dict[str, list[str]] = {}
+    for e in graph.edges:
+        kind = e.get("kind")
+        a, b = e.get("from"), e.get("to")
+        if b not in by or a not in by:
+            continue
+        if kind == "switch":
+            m = re.search(r"开关(\d+)", e.get("label") or "")
+            greens.setdefault(b, []).append((int(m.group(1)) if m else -1, a))
+        elif kind == "page":
+            pages.setdefault(b, []).append(a)
+        elif kind == "entry":
+            entries.setdefault(b, []).append(a)
+
+    parent: dict[str, str] = {}
+    for nid in by:
+        rn = ranks.get(nid, 0)
+        cands = [(sw, p) for sw, p in greens.get(nid, []) if ranks.get(p, -1) < rn]
+        if cands:
+            sws = {sw for sw, _ in cands}
+            if len(sws) == 1:                       # OR：取最浅
+                cands.sort(key=lambda x: (ranks[x[1]], x[1]))
+            else:                                    # AND：取最深
+                cands.sort(key=lambda x: (-ranks[x[1]], x[1]))
+            parent[nid] = cands[0][1]
+            continue
+        cands2 = [p for p in pages.get(nid, []) if ranks.get(p, -1) < rn]
+        if cands2:
+            parent[nid] = sorted(cands2, key=lambda p: (ranks[p], p))[0]
+            continue
+        # 入口（起点虚线）：最后才用，但必须有，否则起点和它的子节点会挤在同一层，
+        # 虚线就变成横跨整张图的一条长线。
+        if entries.get(nid):
+            parent[nid] = sorted(entries[nid], key=lambda p: _node_key(by[p]))[0]
+    return parent
+
+
+def _layout(graph: Graph) -> dict[str, dict]:
+    """以主父为轴的树布局：子节点以父节点为对称中心，层深 = 父深 + 1。
+
+    和以前「整排以 x=0 居中」不同：位置完全由父节点决定，
+    单子节点就是一条竖线，兄弟围绕父节点铺开。
+    开关子节点（绿线）排在中间，页/入口子节点分到两侧。
+    """
+    ranks = _ranks(graph)
+    parent = _tree_parents(graph, ranks)
+    by = {n.id: n for n in graph.nodes}
+
+    children: dict[str, list[str]] = {}
+    for c, p in parent.items():
+        children.setdefault(p, []).append(c)
+
+    green_of: dict[str, set] = {}
+    for e in graph.edges:
+        if e.get("kind") == "switch":
+            green_of.setdefault(e["to"], set()).add(e["from"])
+
+    for p, kids in children.items():
+        greens = [c for c in kids if p in green_of.get(c, ())]
+        others = [c for c in kids if c not in greens]
+        greens.sort(key=lambda c: _node_key(by[c]))
+        others.sort(key=lambda c: _node_key(by[c]))
+        half = len(others) // 2
+        children[p] = others[:half] + greens + others[half:]
+
+    depth: dict[str, int] = {}
+
+    def dep(n: str, guard: int = 0) -> int:
+        if n in depth:
+            return depth[n]
+        if guard > 200 or n not in parent:
+            depth[n] = 0
+            return 0
+        depth[n] = dep(parent[n], guard + 1) + 1
+        return depth[n]
+
+    for nid in by:
+        dep(nid)
+
+    width: dict[str, int] = {}
+
+    def wid(n: str) -> int:
+        if n in width:
+            return width[n]
+        kids = children.get(n) or []
+        width[n] = 1 if not kids else sum(wid(c) for c in kids)
+        return width[n]
+
+    for nid in by:
+        wid(nid)
+
+    x: dict[str, float] = {}
+
+    def place(n: str, left: float) -> None:
+        kids = children.get(n) or []
+        if not kids:
+            x[n] = left + 0.5
+            return
+        cur = left
+        for c in kids:
+            place(c, cur)
+            cur += wid(c)
+        x[n] = (x[kids[0]] + x[kids[-1]]) / 2.0
+
+    roots = [nid for nid in by if nid not in parent and not by[nid].hidden]
+    roots.sort(key=lambda r: _node_key(by[r]))
+    cur = 0.0
+    for r in roots:
+        place(r, cur)
+        cur += wid(r)
+
+    pos = {nid: {"depth": depth[nid], "x": x.get(nid, 0.0)} for nid in by}
+    for n in graph.nodes:
+        if n.hidden:
+            pos[n.id] = dict(pos.get(n.rep) or {"depth": 0, "x": 0.0})
+    return pos
+
+
+# --------------------------------------------------------------------------- 入口
+
+
+def _iter_units(game: GameData):
+    """枚举所有执行单元：(ctx, cmds, page)。"""
+    for map_id in sorted(game.maps):
+        m = game.maps[map_id]
+        map_name = game.map_infos.get(map_id, "")
+        for ev in m.get("events") or []:
+            if not ev:
+                continue
+            for pi, page in enumerate(ev.get("pages") or []):
+                cmds = page.get("list") or []
+                yield (
+                    {
+                        "map": map_id,
+                        "mapName": map_name,
+                        "event": ev.get("id"),
+                        "eventName": (ev.get("name") or "").strip(),
+                        "page": pi,
+                        "unit": "map",
+                        "conditions": page.get("conditions") or {},
+                        # 落点用：触发器 + 事件自己的坐标/朝向（都只占几个字节）
+                        "trigger": page.get("trigger", 0),
+                        "evx": ev.get("x"),
+                        "evy": ev.get("y"),
+                        "evdir": ev.get("direction", 2),
+                        # 这一页有没有立绘：有立绘的是 NPC，站上去会穿模，
+                        # 落点改成「它朝向的前方一格」。
+                        "hasSprite": bool((page.get("image") or {}).get("characterName")),
+                    },
+                    cmds,
+                    page,
+                )
+
+    called = _called_common_events(game)
+    for ce_id in sorted(game.common_events):
+        if ce_id in called:
+            continue
+        ce = game.common_events[ce_id]
+        cmds = ce.get("list") or []
+        yield (
+            {
+                "map": 0,
+                "mapName": "",
+                "event": 0,
+                "eventName": (ce.get("name") or "").strip(),
+                "page": 0,
+                "unit": "common",
+                "conditions": {},
+            },
+            cmds,
+            None,
+        )
+
+
+def _called_common_events(game: GameData) -> set[int]:
+    called: set[int] = set()
+    lists = []
+    for m in game.maps.values():
+        for ev in m.get("events") or []:
+            if not ev:
+                continue
+            for page in ev.get("pages") or []:
+                lists.append(page.get("list") or [])
+    for ce in game.common_events.values():
+        lists.append(ce.get("list") or [])
+    for cmds in lists:
+        for cmd in cmds:
+            if int(cmd.get("code", 0)) == 117:
+                p = cmd.get("parameters") or []
+                if p and isinstance(p[0], int) and p[0] > 0:
+                    called.add(p[0])
+    return called
+
+
+def _required_switches(conds: dict) -> set[int]:
+    out: set[int] = set()
+    if conds.get("switch1Valid") and conds.get("switch1Id"):
+        out.add(int(conds["switch1Id"]))
+    if conds.get("switch2Valid") and conds.get("switch2Id"):
+        out.add(int(conds["switch2Id"]))
+    return out
+
+
+def _switches_turned_on(cmds: list[dict]) -> set[int]:
+    """121 的参数是 [起始id, 结束id, 值]，引擎里 value===0 才是打开。"""
+    out: set[int] = set()
+    for c in cmds or []:
+        if int(c.get("code", 0)) != 121:
+            continue
+        p = c.get("parameters") or []
+        if len(p) < 3:
+            continue
+        try:
+            a, b, v = int(p[0]), int(p[1]), int(p[2])
+        except (TypeError, ValueError):
+            continue
+        if v != 0:
+            continue  # 1 = 关闭，不算推进
+        for sid in range(min(a, b), max(a, b) + 1):
+            out.add(sid)
+    return out
+
+
+def _fix_landing(graph: Graph, unit_info) -> None:
+    """跨地图节点的落点：优先用「主父那一页里指向本图的那条 201」的目标格。
+
+    作者进房间是走门（街道的门 -> 201 -> 房间门口），BFS 猜的入口常常是床/墙角：
+    `m6e2p1` 就是这么站在床上的，后面的「向上 3 格」路线于是从床上穿墙过去。
+    """
+    cmds_of = {u[0]: (u[4] if len(u) > 4 else []) for u in unit_info}
+    by_unit = {n.unit: n for n in graph.nodes}
+    ranks = _ranks(graph)
+    parent = _tree_parents(graph, ranks)
+    for nid, pid in parent.items():
+        dst = by_unit.get(nid)
+        src = by_unit.get(pid)
+        if not dst or not src:
+            continue
+        dm = (dst.source or {}).get("map")
+        sm = (src.source or {}).get("map")
+        if not dm or not sm or dm == sm:
+            continue
+        for c in cmds_of.get(pid) or []:
+            if c.get("code") != 201:
+                continue
+            p = c.get("parameters") or []
+            if len(p) >= 4 and p[1] == dm:
+                dst.source["px"], dst.source["py"] = p[2], p[3]
+                dst.source["anchor"] = [p[2], p[3]]
+                dst.source["land"] = "transfer"
+                if len(p) >= 5:
+                    dst.source["dir"] = p[4]      # 作者写的「进门朝哪」
+                break
+
+
+def build(game_root: str) -> Graph:
+    game = detect_mod.detect(game_root)
+    loaders.load(game)
+
+    interp = Interpreter(game)
+    graph = Graph(game=game)
+
+    unit_info: list[tuple[str, dict, list[Line], set[int]]] = []
+    entries = _map_entries(game)
+    for idx, (ctx, cmds, page) in enumerate(_iter_units(game)):
+        unit_key = _unit_key(ctx, idx)
+        needs = _required_switches(ctx.get("conditions") or {})
+        lines = interp.run(cmds, ctx)
+        on = set(interp.switch_writes)  # 含被内联的公共事件里写的开关
+        ctx["needs"] = sorted(needs)
+        ctx["turns_on"] = sorted(on)
+        unit_info.append((unit_key, ctx, lines, on, cmds))
+        if lines:
+            made = _split_unit(unit_key, ctx, lines, entries, cmds)
+            # 隐形踩点格：朝向按「这一页在操作的那个事件」补一个提示，
+            # 否则站在 NPC 下方时按页朝向（一律朝下）就是背对。
+            if made and (made[0].source or {}).get("land") == "touch":
+                face = _face_hint(game, ctx, cmds)
+                if face:
+                    made[0].source["face"] = face
+            graph.nodes.extend(made)
+
+    _build_edges(graph)
+    _build_page_edges(graph)
+    _build_switch_edges(graph, unit_info)
+    # 内容重复的合成一张卡（数据保留，hidden 标出来）
+    _merge_duplicates(graph)
+    # 边改到代表节点、去重（6 个变体各连一条 → 合并后 1 条）
+    _remap_edges(graph)
+    # 没有前置的挂到虚拟起点（不再按事件号硬串「接着」）
+    _add_start_node(graph)
+    # 跨地图的落点改成「父页 201 的目标格」（走门，不是床上）
+    _fix_landing(graph, unit_info)
+
+    pos = _layout(graph)
+    for n in graph.nodes:
+        n.pos = pos.get(n.id, {"depth": 0, "x": 0})  # type: ignore[attr-defined]
+
+    graph.warnings = list(game.warnings) + list(interp.warnings)
+    return graph
+
+
+def _unit_key(ctx: dict, idx: int) -> str:
+    if ctx.get("map"):
+        return f"m{ctx['map']}e{ctx.get('event')}p{ctx.get('page')}"
+    return f"ce{idx}"
+
+
+def to_payload(graph: Graph) -> dict:
+    nodes = []
+    for n in graph.nodes:
+        d = n.to_dict()
+        d["pos"] = getattr(n, "pos", {"depth": 0, "x": 0})
+        nodes.append(d)
+    return {
+        "game": {
+            "title": graph.game.title,
+            "engine": graph.game.engine,
+            "version": graph.game.version,
+            "width": graph.game.screen_width,
+            "height": graph.game.screen_height,
+        },
+        "nodes": nodes,
+        "edges": graph.edges,
+        "warnings": list(dict.fromkeys(graph.warnings)),
+    }

@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>剧情节点图</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --panel2:#1e2230; --line:#2a3040;
+    --fg:#e6e9f0; --dim:#8b93a7; --accent:#5b9cf8; --scene:#f2a154; --ok:#58c08a; --warn:#e0a850;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{background:var(--bg);color:var(--fg);font:13px/1.5 "Microsoft YaHei UI",system-ui,sans-serif;
+       display:flex;flex-direction:column;overflow:hidden}
+  header{display:flex;align-items:center;gap:12px;padding:9px 14px;
+         border-bottom:1px solid var(--line);background:rgba(15,17,21,.96);z-index:5;flex:none}
+  header h1{font-size:14px;margin:0;font-weight:600}
+  header .meta{font-size:12px;color:var(--dim)}
+  header .genbar{font-size:11.5px;color:#7f8ea8;border:1px solid var(--line);border-radius:999px;padding:1px 9px;white-space:nowrap}
+  header .genbar.bad{color:#e0a850;border-color:#5b432f}
+  #bgbtn{display:none;padding:3px 10px;font-size:11.5px}
+  #bgbtn.show{display:inline-block}
+  .node.pending{opacity:.28}
+  .node.pending rect{stroke-dasharray:4 4}
+  header .sp{flex:1}
+  input.q{background:var(--panel);border:1px solid var(--line);color:var(--fg);
+          border-radius:7px;padding:5px 10px;font-size:12px;width:190px;outline:none}
+  input.q:focus{border-color:var(--accent)}
+  button{background:var(--panel2);border:1px solid var(--line);color:var(--fg);
+         border-radius:7px;padding:5px 11px;font-size:12px;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.on{background:#1d3d66;border-color:var(--accent)}
+  button:disabled{opacity:.45;cursor:default}
+  button.danger{border-color:#a04b4b;color:#f2a0a0;background:#241618}
+
+  #bar{display:none;align-items:center;gap:10px;padding:6px 14px;font-size:11.5px;
+       color:var(--dim);border-bottom:1px solid var(--line);background:#12151b;flex:none}
+  #bar.show{display:flex}
+  #bar .path{color:#9fb0cc;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:52vw}
+  #bar .tag{border:1px solid #2f5b41;color:var(--ok);border-radius:999px;padding:0 8px;font-size:11px}
+  #bar .tag.bad{border-color:#5b432f;color:var(--warn)}
+
+  main{flex:1;display:flex;min-height:0}
+  #graphwrap{flex:1;position:relative;min-width:0;cursor:grab}
+  #graphwrap.drag{cursor:grabbing}
+  svg{width:100%;height:100%;display:block}
+  .edge{fill:none;stroke-width:1.6}
+  .edge.next{stroke:#3d4a63}
+  .edge.branch{stroke:#c08b3e}
+  .edge.switch{stroke:#3f8f7a}
+  .edge.page{stroke:#7a5bb5}
+  .edge.order{stroke:#333a4a;stroke-dasharray:4 5}
+  .edge.entry{stroke:#3a4459;stroke-dasharray:3 5}
+  .edge.hl{stroke-width:2.6;filter:drop-shadow(0 0 4px currentColor)}
+
+  .node{cursor:pointer}
+  .node rect{stroke-width:1.4;rx:9}
+  .node.scene rect{fill:#2a1f16;stroke:#6b4a2a}
+  .node.talk rect{fill:#191d27;stroke:#2f3647}
+  .node.sel rect{stroke:var(--accent);stroke-width:2.2}
+  .node:hover rect{stroke:#7fa9e8}
+  .node text{fill:#cfd5e2;font-size:10.5px;pointer-events:none}
+  .node .idx{fill:#7d8699;font-size:9px}
+  .node .cg{fill:#f2a154;font-size:9px}
+  .node .nid{fill:#4f5a72;font-size:8.5px}
+  .node.dim{opacity:.22}
+  /* 虚拟起点：只是标记，不可点、不可拖 */
+  .node.start{pointer-events:none}
+  .node.start rect{fill:#141821;stroke:#3a4152;stroke-dasharray:5 4}
+  .node.start text{fill:#7f8ea8}
+  /* 合并卡里的位置下拉 */
+  .gsel{width:100%;height:20px;font-size:11px;background:#1d222c;color:#c8d2e4;
+        border:1px solid #2f3a4f;border-radius:5px;outline:none;padding:0 4px;cursor:pointer}
+  #resetpos{display:none}
+  #resetpos.show{display:inline-block}
+
+  #panel{width:470px;flex:none;border-left:1px solid var(--line);background:var(--panel);
+         display:flex;flex-direction:column;min-height:0}
+  #panel.hide{display:none}
+
+  /* ---------- 后台生成：自己的引擎，画面收在屏幕外 ---------- */
+  #gslot{position:fixed;left:-20000px;top:0;width:816px;height:624px;overflow:hidden;z-index:80;
+         background:#000;pointer-events:none}
+  #gslot.viewing{left:50%;top:50%;transform:translate(-50%,-50%);
+                width:min(92vw,1100px,calc(86vh * 816 / 624));height:auto;aspect-ratio:816/624;
+                border:1px solid #2f3a4f;border-radius:10px;
+                box-shadow:0 24px 70px rgba(0,0,0,.78)}
+  #gplayer{width:816px;height:624px;border:0;display:block;transform-origin:top left}
+  #bgveil{position:fixed;inset:0;background:rgba(8,10,14,.82);z-index:75;display:none}
+  #bgveil.show{display:block}
+  #bgcap{position:fixed;left:50%;transform:translateX(-50%);top:14px;z-index:82;display:none;
+         font-size:12px;color:#9fb0cc;background:rgba(24,30,42,.92);border:1px solid #2f3a4f;
+         border-radius:999px;padding:4px 14px;pointer-events:none}
+  #bgcap.show{display:block}
+  .playerbox{background:#000;flex:none;position:relative;aspect-ratio:816/624;overflow:hidden}
+  .phead{padding:10px 12px;border-bottom:1px solid var(--line);flex:none}
+  .phead .t{font-size:13px;font-weight:600;margin-bottom:3px}
+  .phead .s{font-size:11px;color:var(--dim)}
+  .playerinner{position:absolute;top:0;left:0;width:816px;height:624px;transform-origin:top left}
+  #player{width:816px;height:624px;border:0;display:block}
+  /* 加载提示只做一个小胶囊挂右上角：整块黑屏太影响观感，
+     切换时保留上一帧画面，直到新场景画出来 */
+  .loading{position:absolute;top:8px;right:10px;left:auto;bottom:auto;
+           background:rgba(12,14,20,.78);border:1px solid var(--line);border-radius:999px;
+           display:flex;align-items:center;justify-content:center;
+           color:#9aa3b5;font-size:11px;pointer-events:none;padding:3px 10px;white-space:nowrap}
+  .loading:empty{display:none}
+  .controls{display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line);flex:none}
+  .controls button{padding:4px 9px}
+  #text{flex:1;overflow:auto;padding:10px 14px}
+  .lb{padding:5px 8px;border-radius:6px;margin-bottom:4px;cursor:pointer;white-space:pre-wrap;
+      font-size:12.5px;line-height:1.65;border-left:2px solid transparent}
+  .lb:hover{background:#1d2230}
+  .lb.on{background:#1b2b45;border-left-color:var(--accent)}
+  .lb .cm{color:#6f788c;font-style:italic;display:block;font-size:11.5px}
+  .lb .br{color:#c08b3e;font-size:11px;display:block}
+  /* 本节点结束的占位块：点了回到「最后一句播完」那一刻的缓存 */
+  .lb.end{margin-top:10px;border-top:1px dashed #3a4152;border-left-color:transparent;
+          padding-top:9px;color:#7c8698;font-size:11.5px;font-style:italic}
+  .lb.end.on{color:#cfe0ff}
+  .tabs{display:flex;gap:6px;align-items:center}
+
+  /* ---------- 空状态 ---------- */
+  #empty{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+         background:var(--bg);z-index:20}
+  #empty.hide{display:none}
+  .ezone{text-align:center;width:min(560px,86vw)}
+  .ezone .ring{width:76px;height:76px;margin:0 auto 22px;border:2px dashed #39425a;border-radius:20px;
+       display:flex;align-items:center;justify-content:center;color:#4d5872;font-size:28px;transition:.18s}
+  .ezone.over .ring{border-color:var(--accent);color:var(--accent);background:#16203a}
+  .etitle{font-size:19px;font-weight:600;margin-bottom:10px}
+  .ehint{font-size:12.5px;color:var(--dim);line-height:2}
+  .ehint code{background:#1d222c;padding:1px 6px;border-radius:4px;font-size:11.5px;color:#9fb0cc}
+  .ebusy{margin-top:22px;font-size:13px;color:#9fb0cc;display:none}
+  .ebusy.show{display:block}
+  .spinner{display:inline-block;width:13px;height:13px;border:2px solid #2f3a4f;
+       border-top-color:var(--accent);border-radius:50%;animation:sp .8s linear infinite;vertical-align:-2px;margin-right:8px}
+  @keyframes sp{to{transform:rotate(360deg)}}
+  .recent{margin-top:30px;text-align:left}
+  .recent .rt{font-size:11.5px;color:#5c6577;margin-bottom:8px;text-align:center}
+  .rrow{position:relative}
+  .ritem{display:block;width:100%;text-align:left;background:var(--panel);border:1px solid var(--line);
+       border-radius:9px;padding:9px 12px;margin-bottom:7px;cursor:pointer}
+  .rrow .ritem{padding-right:36px}
+  .rdel{position:absolute;right:8px;top:50%;transform:translateY(-50%);width:22px;height:22px;
+       display:flex;align-items:center;justify-content:center;border:1px solid transparent;
+       background:transparent;color:#5c6577;border-radius:6px;font-size:12px;line-height:1;
+       cursor:pointer;opacity:.5;transition:opacity .12s,color .12s,border-color .12s}
+  .rdel:hover{opacity:1;color:#ff8080;border-color:#5b3a3a;background:rgba(255,90,90,.10)}
+  .ritem:hover{border-color:var(--accent)}
+  .ritem .rn{font-size:12.5px;color:var(--fg)}
+  .ritem .rp{font-size:11px;color:#5c6577;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+  /* ---------- 拖拽提示层 ---------- */
+  #dropveil{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+    background:rgba(10,16,28,.72);border:3px dashed var(--accent);z-index:60;
+    font-size:17px;color:#cfe0ff;pointer-events:none}
+  #dropveil.show{display:flex}
+</style>
+</head>
+<body>
+<header>
+  <h1>剧情节点图</h1>
+  <span class="meta" id="meta"></span>
+  <span class="genbar" id="genbar"></span>
+  <button id="bgbtn" title="显示/隐藏后台生成的画面">后台画面</button>
+  <span class="sp"></span>
+  <input class="q" id="q" placeholder="搜索标题 / 台词 / 节点id（如 m3e35p4），回车跳转">
+  <div class="tabs">
+    <button id="f-all" class="on">全部</button>
+    <button id="f-scene">有图</button>
+    <button id="f-branch">分支点</button>
+    <button id="fit">适应窗口</button>
+    <button id="resetpos" title="把拖动过的节点位置清掉，回到自动布局">重置布局</button>
+    <button id="closegraph" title="关掉当前剧情图，回到首页">关闭剧情图</button>
+  </div>
+</header>
+
+<div id="bar">
+  <span class="path" id="barpath"></span>
+  <span class="tag" id="bartag"></span>
+</div>
+
+<main>
+  <div id="graphwrap"><svg id="graph"><g id="root"></g></svg></div>
+  <aside id="panel" class="hide">
+    <div class="phead">
+      <div class="t" id="ptitle">没有选中节点</div>
+      <div class="s" id="psub">点击左侧任意节点开始</div>
+    </div>
+    <div class="playerbox">
+      <div class="playerinner" id="pinner">
+        <iframe id="player" src="about:blank"></iframe>
+      </div>
+      <div class="loading" id="pl">引擎启动中…</div>
+    </div>
+    <div class="controls">
+      <button id="prev">← 上一句</button>
+      <button id="next">下一句 →</button>
+      <button id="play">自动播放</button>
+      <button id="close">关闭</button>
+    </div>
+    <div id="text"></div>
+  </aside>
+</main>
+
+<div id="empty">
+  <div class="ezone" id="ezone">
+    <div class="ring">↓</div>
+    <div class="etitle" id="etitle">把游戏拖进来</div>
+    <div class="ehint" id="ehint">
+      拖 <b>Game.exe</b> 或整个游戏文件夹到窗口任意位置<br>
+      不复制任何素材，只在游戏目录里写一个几百 KB 的 <code>www\.stage\</code>
+    </div>
+    <div class="ebusy" id="ebusy"><span class="spinner"></span><span id="ebusytext">正在解析剧情…</span></div>
+    <div class="recent" id="recent"></div>
+  </div>
+</div>
+
+<div id="dropveil">放开以打开这个游戏</div>
+<div id="gslot"><iframe id="gplayer" src="about:blank"></iframe></div>
+<div id="bgveil"></div>
+<div id="bgcap"></div>
+
+<script src="/app.js?v=11"></script>
+</body>
+</html>
