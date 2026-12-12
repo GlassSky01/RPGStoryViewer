@@ -1075,7 +1075,7 @@
     renderText(n);
     // 先把节点塞给预览引擎，再挪镜头：centerOn 会触发整张 SVG 重排，
     // 同步做会把引擎发回来的第一句消息拖后几百毫秒。
-    goTo(n.id);
+    goTo(n.id, state.conditionPreview());
     setTimeout(function () { centerOn(n); }, 0);
     history.replaceState(null, '', '#node=' + encodeURIComponent(id));
   }
@@ -1087,7 +1087,136 @@
     parent.appendChild(title);
   }
 
+  var conditionWrites = Promise.resolve();
+
+  function conditionControls(n, groups) {
+    var settings = state.graph.conditions || (state.graph.conditions = {});
+    var saved = settings[n.id] || (settings[n.id] = {});
+
+    function assignRules(rules, item, selected) {
+      item.rows.forEach(function (r) {
+        Object.keys(r.block.tests).forEach(function (key) { rules[key] = false; });
+      });
+      if (selected) Object.assign(rules, selected.tests);
+    }
+
+    function save(item, index, enabled) {
+      item.enabled = enabled;
+      item.index = index;
+      item.refresh();
+      // 仅更新尚未执行的判断，不重启解释器或跳转对白。
+      if (activeRules) assignRules(activeRules, item, enabled && item.rows[index].block);
+      saved[item.id] = { index: index, enabled: enabled };
+      var body = JSON.stringify({ gameId: state.gameId, node: n.id, key: String(item.id),
+        index: index, enabled: enabled });
+      conditionWrites = conditionWrites.then(function () {
+        return fetch('/api/condition', { method: 'POST', body: body, keepalive: true })
+          .then(function (response) { return response.json(); })
+          .then(function (result) { if (!result.ok) throw new Error(); });
+      }).catch(function () { toast('条件设置保存失败'); });
+    }
+
+    // 进入指定分支时只临时覆盖到达它的路径，不改写已保存的单选项。
+    var activeRules;
+    function preview(row, line) {
+      if (!groups.size) return;
+      var rules = {};
+      groups.forEach(function (g) {
+        assignRules(rules, g, g.enabled && g.rows[g.index].block);
+      });
+      if (line != null) {
+        for (var block of n.lines[line].blocks) {
+          if (!block.tests) continue;
+          assignRules(rules, groups.get(block.structure), block);
+          if (row && row.block === block) break;
+        }
+      }
+      activeRules = rules;
+      return { rules: rules, line: row ? 0 : line, enterKey: row && Object.keys(row.block.tests)[0] };
+    }
+
+    function enter(row) {
+      if (previewPaused) setPreviewPaused(false);
+      goTo(n.id, preview(row, row.line));
+    }
+
+    groups.forEach(function (item, id) {
+      var title = item.title, rows = item.rows, count = rows.length;
+      item.id = id;
+      var pref = saved[id] || {};
+      var required = rows.some(function (r) { return r.block.required; });
+      item.enabled = required || pref.enabled !== false;
+      item.index = Number.isInteger(pref.index) && pref.index >= 0 && pref.index < count ? pref.index : 0;
+      title.classList.add('condition-title');
+      var tools = document.createElement('span');
+      tools.className = 'condition-tools';
+      tools.innerHTML = '<button type="button">进入</button><button type="button">切换</button><button type="button">关闭</button><span></span>';
+      title.appendChild(tools);
+      var start = tools.children[0], cycle = tools.children[1], toggle = tools.children[2], counter = tools.children[3];
+      start.onclick = function () { enter(rows[item.index]); };
+      toggle.disabled = required;
+      if (toggle.disabled) toggle.title = '必须有一个条件生效';
+      cycle.onclick = function () {
+        var next = (item.index + 1) % count;
+        save(item, next, true);
+      };
+      toggle.onclick = function () {
+        save(item, item.index, !item.enabled);
+      };
+      rows.forEach(function (row, index) {
+        var group = row.element, heading = group.firstElementChild;
+        var fold = document.createElement('button');
+        fold.className = 'condition-fold';
+        fold.textContent = heading.textContent;
+        fold.setAttribute('aria-expanded', 'true');
+        heading.classList.add('condition-header');
+        heading.replaceChildren(fold);
+        var label = document.createElement('label');
+        label.className = 'condition-radio';
+        var radio = row.radio = document.createElement('input');
+        radio.type = 'radio';
+        radio.name = 'condition-' + id;
+        radio.setAttribute('aria-label', row.block.label);
+        radio.onchange = function () { save(item, index, true); };
+        label.append(radio, (index + 1) + '/' + count);
+        var actions = document.createElement('span');
+        actions.className = 'condition-tools';
+        var jump = document.createElement('button');
+        jump.type = 'button';
+        jump.textContent = '进入';
+        jump.onclick = function () { enter(row); };
+        actions.append(jump, label);
+        heading.appendChild(actions);
+        var body = document.createElement('div');
+        body.className = 'condition-body';
+        var inner = document.createElement('div');
+        while (heading.nextSibling) inner.appendChild(heading.nextSibling);
+        body.appendChild(inner);
+        group.appendChild(body);
+        fold.onclick = function () {
+          var closed = body.classList.toggle('collapsed');
+          inner.inert = closed;
+          fold.setAttribute('aria-expanded', String(!closed));
+        };
+      });
+      item.refresh = function () {
+        title.classList.toggle('condition-off', !item.enabled);
+        counter.textContent = (item.index + 1) + '/' + count;
+        start.disabled = !item.enabled;
+        toggle.textContent = item.enabled ? '关闭' : '启用';
+        rows.forEach(function (r, i) {
+          r.radio.checked = i === item.index;
+          r.element.inert = !item.enabled;
+          r.element.classList.toggle('condition-off', !item.enabled);
+        });
+      };
+      item.refresh();
+    });
+    return preview;
+  }
+
   function renderLines(box, n) {
+    var groups = new Map();
     var stack = [];
     n.lines.forEach(function (ln, i) {
       var blocks = ln.blocks || [];
@@ -1115,6 +1244,13 @@
           group.classList.add('choice-block');
           heading.textContent = '◆ ' + blocks[level].label;
         }
+        if (blocks[level].tests) {
+          if (!groups.has(structure)) {
+            var title = parent.classList.contains('range-group') ? parent.firstElementChild : parent.lastElementChild;
+            groups.set(structure, { title: title, rows: [] });
+          }
+          groups.get(structure).rows.push({ element: group, line: i, block: blocks[level] });
+        }
         group.appendChild(heading);
         parent.appendChild(group);
         stack.push({ id: blocks[level].id, element: group });
@@ -1127,9 +1263,14 @@
       if (ln.c && ln.c.length) html += '<span class="cm">' + esc(ln.c.join('\n')) + '</span>';
       html += esc((ln.t || []).join('\n') || '（旁白）');
       d.innerHTML = html;
-      d.onclick = function () { jumpLine(i); };
+      d.onclick = function () {
+        if (previewPaused) return;
+        if (blocks.some(function (b) { return b.tests; })) goTo(n.id, state.conditionPreview(null, i));
+        else jumpLine(i);
+      };
       parent.appendChild(d);
     });
+    state.conditionPreview = conditionControls(n, groups);
   }
 
   function renderText(n) {
@@ -1189,14 +1330,14 @@
     }
   }
 
-  function goTo(id) {
+  function goTo(id, preview) {
     var f = $('#player');
     if (state.booted && f.contentWindow && f.contentWindow.stageGo) {
       $('#pl').style.display = 'flex';
       $('#pl').textContent = '加载中…';
-      f.contentWindow.stageGo(id, false);
+      f.contentWindow.stageGo(id, false, preview);
     } else {
-      pending = id;
+      pending = { id: id, preview: preview };
     }
   }
 
@@ -1271,7 +1412,7 @@
       setPreviewPaused(previewPaused);
       $('#pl').style.display = 'flex';
       $('#pl').textContent = '选择一个节点';
-      if (pending) { goTo(pending); pending = null; }
+      if (pending) { goTo(pending.id, pending.preview); pending = null; }
       return;
     }
     if (d.kind === 'ready') {

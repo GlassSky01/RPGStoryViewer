@@ -58,6 +58,7 @@ class Interpreter:
         self.pending_break = False
         self.branch = []
         self.branch_blocks = []
+        self.call_path = []
         self.block_id = 0
         self.ctx = ctx
         self.ce_names = []
@@ -75,7 +76,7 @@ class Interpreter:
         return [p.clone() for p in self.pics.values() if p.visible]
 
     def _new_line(self, cmd_idx: int) -> Line:
-        src = dict(self.ctx, cmd=cmd_idx, ce=list(self.ce_names))
+        src = dict(self.ctx, cmd=cmd_idx, ce=list(self.ce_names), calls=list(self.call_path))
         if self.transfer:
             src["map"], src["px"], src["py"] = self.transfer
         line = Line(
@@ -199,7 +200,7 @@ class Interpreter:
 
             # ---- 公共事件 ------------------------------------------------
             if code == op.COMMON_EVENT:
-                self._call_common_event(params, i, depth)
+                self._call_common_event(params, base + i, depth)
                 i += 1
                 continue
 
@@ -217,6 +218,8 @@ class Interpreter:
                         relation = "else-if" if is_else else "and"
                     before = len(self.lines)
                     block = self._walk_branch(label, sub, depth, base + off, structure, relation)
+                    block.command = ".".join(map(str, [*self.call_path, base + i]))
+                    block.positive = not is_else
                     if not is_else and off + len(sub) == end and len(self.lines) > before:
                         siblings.append((i, end, block))
                 i = end + 1
@@ -296,7 +299,10 @@ class Interpreter:
             ordered = sorted((lo, hi) for _, lo, hi in group)
             if any(a[1] >= b[0] for a, b in zip(ordered, ordered[1:])):
                 return
+            exhaustive = (ordered[0][0] == float("-inf") and ordered[-1][1] == float("inf")
+                          and all(a[1] + 1 == b[0] for a, b in zip(ordered, ordered[1:])))
             for block, lo, hi in group:
+                block.exhaustive = exhaustive
                 block.case = (group[0][0].key, variable, _range_label(lo, hi))
 
         for start, end, block in siblings:
@@ -504,11 +510,13 @@ class Interpreter:
         if not ce:
             self.warnings.append(f"调用了不存在的公共事件 CE{ce_id}")
             return
+        self.call_path.append(idx)
         self.ce_stack.append(ce_id)
         self.ce_names.append(_ce_label(ce_id, ce))
         try:
             self._walk(ce.get("list") or [], depth + 1)
         finally:
+            self.call_path.pop()
             self.ce_stack.pop()
             self.ce_names.pop()
 

@@ -571,6 +571,16 @@
       });
     }
 
+    // 用调用点区分同一公共事件的多次执行，根页直接运行 117 时补上第 0 条。
+    function commandKey(it) {
+      var path = S.unit && S.unit.ce ? [0] : [];
+      for (var parent = S.active; parent && parent !== it; parent = parent._childInterpreter) {
+        path.push(parent._index - 1);
+      }
+      path.push(it._index);
+      return path.join('.');
+    }
+
     var origExec = Game_Interpreter.prototype.executeCommand;
     Game_Interpreter.prototype.executeCommand = function () {
       // 117 调公共事件时，真正的指令跑在子解释器里；判定要顺着解释器栈找
@@ -618,6 +628,23 @@
 
       if (S.phase !== 'prefix') {
         var c0 = this._list[this._index];
+        if (c0 && c0.code === 111 && S.phase === 'node' && S.previewRules) {
+          var address = commandKey(this);
+          if (S.enterKey === address) {
+            // 从判断指令开始恢复原速，保留条件块内首句之前的动作。
+            S.enterKey = null;
+            S.ff = false;
+            unstickMessage();
+          }
+          var forced = S.previewRules[address];
+          if (typeof forced === 'boolean') {
+            this._indent = c0.indent || 0;
+            this._branch[this._indent] = forced;
+            if (!forced) this.skipBranch();
+            this._index++;
+            return true;
+          }
+        }
         if (c0 && c0.code === 102 && S.ff && !S.step && !c0.stageChoice) {
           this._branch[c0.indent || 0] = 0;
           this._index++;
@@ -634,7 +661,8 @@
           var ci0 = this._index;
           // 到站要在「这条 101 执行之前」判：执行之后对话框才排队，
           // 那时关 ff 已经晚一步，快进定时器可能把这条也收掉。
-          if (arrived(dp0, ci0)) {
+          var key = commandKey(this);
+          if (arrived(dp0, ci0, key)) {
             S.ff = false;
             // 到站的就是要找的第几句：记下来，afterLine 直接用它，不再按 (d,cmd) 反查
             if (S.wantLine !== null && S.wantLine !== undefined) {
@@ -654,7 +682,7 @@
           // 只有下标真的变了才算这一句被执行过
           if (this._index !== ci0) {
             bindChoice(this);
-            afterLine(dp0, ci0);
+            afterLine(dp0, ci0, key);
           }
           return r0;
         }
@@ -664,7 +692,7 @@
 
       if (this._index >= S.startCmd) {
         S.phase = 'node';
-        S.ff = !!S.want;
+        S.ff = !!(S.want || S.enterKey);
         trace('arrive:' + this._index);
         if (S.genMode) {
           // 生成模式：到站就拍照，不播这个节点自己的对话
@@ -1259,7 +1287,7 @@
       var c = l && l.cmd !== undefined && l.cmd !== null ? (l.cmd | 0) : -1;
       // 公共事件整页直跑时，运行时的深度是 0（不再嵌套一层子解释器）
       var d = ce ? 0 : ((l && l.dp) | 0);
-      return { c: c, d: d };
+      return { c: c, d: d, key: (l.calls || []).concat(c).join('.') };
     });
     S.posNode = node.id;
     return S.pos;
@@ -1273,9 +1301,13 @@
 
   // 从第 from 句往后找第一句落在 (d, cmd) 上的；找不到再从头找。
   // 「往后找」是为了同一张指令表被调用两次（循环、多次 117）时按顺序落位。
-  function lineOfPos(d, cmd, from) {
+  function lineOfPos(d, cmd, from, key) {
     var P = S.pos || [];
     var n = P.length;
+    if (key) {
+      var exact = P.findIndex(function (pos) { return pos.key === key; });
+      if (exact >= 0) return exact;
+    }
     var k;
     for (k = Math.max(0, from | 0); k < n; k++) {
       if (P[k].c === cmd && P[k].d === d) return k;
@@ -1287,19 +1319,20 @@
   }
 
   // 到站判定（在 101 执行「之前」调用，这样才能在这一句显示前把 ff 关掉）
-  function arrived(d, cmd) {
+  function arrived(d, cmd, key) {
     if (S.step) {
       if (!S.cur) return true;
-      return d !== S.cur.d || cmd > S.cur.i;
+      return d !== S.cur.d || cmd > S.cur.i || (S.cur.key && key !== S.cur.key);
     }
     if (!S.want) return false;
+    if (S.previewRules && S.want.key) return key === S.want.key;
     if (S.want.d >= 0 && d !== S.want.d) return false;
     return cmd >= S.want.c;
   }
 
   // 一条对话真的被执行了：更新「现在停在哪一句」
-  function afterLine(d, cmd) {
-    S.cur = { d: d, i: cmd };
+  function afterLine(d, cmd, key) {
+    S.cur = { d: d, i: cmd, key: key };
     // 跳句时是照着「第几句」找过来的：到站的那一条就落在这句上。
     // 公共事件（117）里的对话，cmd 是它自己表里的下标，20 个分支可能都是 0，
     // 靠 (d,cmd) 反查会落到第一个同坐标的句子上（高亮跳到第 2 句、而画面显示的是第 21 句）。
@@ -1307,7 +1340,7 @@
       S.line = S.forceLine;
       S.forceLine = null;
     } else {
-      var k = lineOfPos(d, cmd, S.line);
+      var k = lineOfPos(d, cmd, S.line, key);
       if (k >= 0) S.line = k;
     }
     S.staticLine = null;
@@ -1431,7 +1464,7 @@
     }
 
     // 3) 目标就在当前位置之后：不重建世界，从这儿快进过去
-    if (running && S.cur && S.cur.d === tgt.d && tgt.c >= S.cur.i) {
+    if (running && S.cur && S.cur.d === tgt.d && tgt.c >= S.cur.i && (!tgt.d || S.cur.key === tgt.key)) {
       if (tgt.c === S.cur.i) {
         notify('line'); // 已经在这一句上，重画一下高亮就行
         return true;
@@ -1509,7 +1542,7 @@
     S.seen = {};
     S.staticLine = null;
     S.forceLine = null;
-    S.ff = !!S.want;
+    S.ff = !!(S.want || S.enterKey);
 
     var it = new Game_Interpreter();
     it.setup(list, (node.source || {}).event || 0);
@@ -1526,7 +1559,7 @@
       // 生成模式下必须在这里拍照——到站钩子只在前缀分支里，走不到就永远不会回调。
       S.phase = 'node';
       // 没有快照的节点（MZ 还没生成状态）也要能跳句：target > 0 时保持快进
-      S.ff = !!S.want;
+      S.ff = !!(S.want || S.enterKey);
       if (S.genMode) {
         S.genMode = false;
         var gf = S.genCb;
@@ -1567,7 +1600,7 @@
     // 目标句有指令下标才快进；没有（老数据）就老实从第一句开始
     S.want = target > 0 ? posOf(target) : null;
     S.wantLine = target > 0 ? target : null;
-    S.ff = !!S.want;
+    S.ff = !!(S.want || S.enterKey);
 
     var apply = function () {
       applySnapshot(node.state, function (prepErr) {
@@ -1663,10 +1696,10 @@
 
   function pushCheckpoint(it, d, cmd) {
     try {
-      var l = lineOfPos(d, cmd, S.line);
+      var l = lineOfPos(d, cmd, S.line, commandKey(it));
       if (l < 0) return;                     // 这句不在静态表里，不录
       var last = S.cache.length ? S.cache[S.cache.length - 1] : null;
-      if (last && last.i === cmd && last.d === d) return;  // 重跑同一句，别重复存
+      if (last && last.l === l && last.i === cmd && last.d === d) return;  // 重跑同一句，别重复存
       // 同一句已经录过：用新的替换（状态以最新这次为准）。
       // 注意不能「把这份之后的都丢掉」——那样往回跳一次，后面的缓存就没了，
       // 再往前跳又得从头跑一遍（用户要的是「来回跳都读缓存」）。
@@ -1807,6 +1840,7 @@
         // 目标句没到站就跑完了 = 这句在没走到的分支里，或者被循环跳过了。
         // 报 miss 而不是 end：外面要能说清「为什么没停在那儿」。
         var missed = !!S.want;
+        S.enterKey = null;
         var wantLine = missed ? lineOfPos(S.want.d, S.want.c, S.line) : -1;
         if (missed && S.wantLine !== null && S.wantLine !== undefined) wantLine = S.wantLine;
         S.want = null;
@@ -1836,7 +1870,7 @@
         for (var li = 0; li < S.lines.length; li++) if (!ran[li]) S.dead[li] = 1;
         // 页跑完了，但静态表里后面还有句子（都在别的分支里）：直接接着往下摆一句，
         // 别先弹「本节点结束」再让用户点第二次——那样看起来就是「节点走不到头」。
-        if (S.line < S.lines.length - 1 && S.endedAt !== S.line) {
+        if (!S.previewRules && S.line < S.lines.length - 1 && S.endedAt !== S.line) {
           S.endedAt = S.line;
           S.done = false;
           trace('endadv@' + S.line);
@@ -1983,7 +2017,7 @@
         // 但静态表里后面还有句子（都在别的条件分支里，这一遍没走到）：
         // 「下一句」就按剧本把它们一句句静态摆出来，别直接收尾——
         // 不然节点里明明还有 20 句，用户只能看到第 1 句（m3e36p0 就是这样）。
-        if (S.line < S.lines.length - 1) {
+        if (!S.previewRules && S.line < S.lines.length - 1) {
           S.done = false;
           jump(S.line + 1);
           return;
@@ -2014,7 +2048,11 @@
 
   function prev() {
     if (S.paused || S.line <= 0) return;
-    jump(S.line - 1);
+    var target = S.line - 1;
+    if (S.previewRules) {
+      while (target >= 0 && !S.seen[target]) target--;
+    }
+    if (target >= 0) jump(target);
   }
 
   function jump(i) {
@@ -2047,7 +2085,7 @@
     // 点的就是当前这一句：只要重画高亮，别把已经显示着的对话清掉
     var tgt = posOf(i);
     if (tgt && S.cur && !S.done && $gameMessage.hasText() &&
-        S.staticLine === null && S.cur.d === tgt.d && S.cur.i === tgt.c) {
+        S.staticLine === null && S.cur.d === tgt.d && S.cur.i === tgt.c && (!tgt.d || S.cur.key === tgt.key)) {
       notify('line', i);
       return;
     }
@@ -2120,13 +2158,13 @@
     var p = S.pending;
     if (p) {
       S.pending = null;
-      window.stageGo(p.id, p.auto);
+      window.stageGo(p.id, p.auto, p.preview);
     }
   }
 
-  window.stageGo = function (nodeId, autoplay) {
+  window.stageGo = function (nodeId, autoplay, preview) {
     if (S.busy) {
-      S.pending = { id: nodeId, auto: autoplay };
+      S.pending = { id: nodeId, auto: autoplay, preview: preview };
       return;
     }
     S.busy = true;
@@ -2168,7 +2206,10 @@
         S.ff = false;
         S.cache = [];
         S.loading = true;
-        S.pendingJump = null;
+        S.previewRules = preview && preview.rules;
+        S.enterKey = preview && preview.enterKey;
+        S.pendingJump = preview ? preview.line : null;
+        S.endedAt = null;
         S.phase = 'idle';
         // 上一个节点的解释器必须先停掉：它可能还挂着 201/230，
         // 进图期间继续跑会抢场景、把 201 吞掉，enterMap 就一直等不到场景（15 s 超时）

@@ -31,26 +31,33 @@ _SCENE_MARK = re.compile(r"^[★☆〇○●◎《【\[]")
 
 def _display_blocks(line: Line) -> list[dict]:
     blocks = []
+    # 每个可见分支记录到达它所需的判断结果。路径含公共事件调用位置。
+    tests = {}
     previous = ""
     for label, block in zip(line.branch, line.branch_blocks):
-        key, relation = block.key, block.relation
-        if previous == "range":
-            previous = "range" if relation == "and" else ""
-            continue
-        if block.case:
-            group, variable, case = block.case
-            blocks.append({"id": -group, "label": f"根据变量 {variable}"})
-            blocks.append({"id": key, "label": case, "structure": group})
-            previous = "range" if relation == "and" else ""
-            continue
-        if relation != "else-if":
-            if previous == "and":
-                blocks[-1]["label"] += " 且 " + label.removeprefix("条件：")
-            else:
-                if previous == "else-if":
-                    label = "否则如果：" + label[3:] if label.startswith("条件：") else "否则"
-                blocks.append({"id": key, "label": label, "structure": block.structure})
-        previous = relation
+        in_range = previous == "range" or bool(block.case)
+        if block.command:
+            tests[block.command] = block.positive
+        if previous not in ("and", "range") and block.relation != "else-if":
+            if block.case:
+                group, variable, label = block.case
+                blocks.append({"id": -group, "label": f"根据变量 {variable}"})
+            elif previous == "else-if":
+                label = "否则如果：" + label[3:] if block.positive else "否则"
+            item = {"id": block.key, "label": label,
+                    "structure": block.case[0] if block.case else block.structure}
+            if tests:
+                item["tests"] = tests
+                if block.exhaustive or not block.positive:
+                    item["required"] = True
+            blocks.append(item)
+        elif previous == "and":
+            blocks[-1]["label"] += " 且 " + label.removeprefix("条件：")
+        previous = block.relation
+        if previous == "and" and in_range:
+            previous = "range"
+        if not previous:
+            tests = {}
     return blocks
 
 
@@ -106,6 +113,7 @@ class Node:
                     # 条件分支/选项会把没走到的句子也算进 lines，靠序号对不上。
                     "cmd": ln.src.get("cmd"),
                     "dp": len(ln.src.get("ce") or []),
+                    "calls": ln.src.get("calls", []),
                     "t": list(ln.text),
                     "c": list(ln.comments),
                     "b": list(ln.branch),

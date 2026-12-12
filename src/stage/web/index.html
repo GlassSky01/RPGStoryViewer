@@ -150,6 +150,24 @@
   .choice-link{display:block;width:100%;padding:4px 0;margin-bottom:4px;text-align:left;
                white-space:normal;overflow-wrap:anywhere;color:#c8afff;border:0;background:transparent}
   .choice-link:hover,.choice-link:focus-visible{background:#32284b}
+  .condition-title,.condition-header,.condition-tools,.condition-radio{display:flex;align-items:center;gap:6px}
+  .condition-title,.condition-header{justify-content:space-between;flex-wrap:wrap}
+  .condition-tools,.condition-radio{margin-left:auto;flex:none;font-size:11px;font-variant-numeric:tabular-nums;color:var(--dim)}
+  .condition-tools button{font-size:11px;padding:2px 7px;line-height:1.45}
+  .condition-title .condition-tools span,.condition-radio{min-width:3ch;text-align:right}
+  .condition-fold{display:flex;align-items:baseline;gap:5px;flex:1;min-width:65px;text-align:left;
+                  background:transparent;border:0;border-radius:3px;color:inherit;padding:2px 0;font:inherit;overflow-wrap:anywhere}
+  .condition-fold::before{content:"▼";font-size:9px;transition:transform 100ms}
+  .condition-fold[aria-expanded=false]::before{transform:rotate(-90deg)}
+  .condition-radio{cursor:pointer}
+  .condition-radio input{appearance:none;margin:0;width:13px;height:13px;border:1px solid #798597;border-radius:50%;cursor:pointer}
+  .condition-radio input:checked{background:radial-gradient(circle,#58db95 0 42%,transparent 48%);border-color:#58db95}
+  .condition-body{display:grid;grid-template-rows:1fr;transition:grid-template-rows 100ms ease}
+  .condition-body>div{min-height:0;overflow:hidden}
+  .condition-body.collapsed{grid-template-rows:0fr}
+  .condition-off{filter:grayscale(1);opacity:.56}
+  .condition-title.condition-off{opacity:1;color:var(--dim)}
+  .condition-tools button:disabled{opacity:.4;cursor:not-allowed}
   .lb.end{margin-top:10px;border-top:1px dashed #3a4152;border-left-color:transparent;
           padding-top:9px;color:#7c8698;font-size:11.5px;font-style:italic}
   .lb.end.on{color:#cfe0ff}
@@ -283,6 +301,6 @@
 <div id="bgveil"></div>
 <div id="bgcap"></div>
 
-<script src="/app.js?v=47"></script>
+<script src="/app.js?v=49"></script>
 </body>
 </html>

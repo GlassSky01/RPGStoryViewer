@@ -41,7 +41,8 @@ BUNDLE_FORMAT = "rpgcg-stage-bundle"
 # bundle 16 = 同一变量的互斥区间分组
 # bundle 17 = 保留原生选项窗口参数及子节点映射
 # bundle 18 = 标记同一条件结构的各条支路
-BUNDLE_VERSION = 18
+# bundle 19 = 条件预览的判断路径与必选标记
+BUNDLE_VERSION = 19
 # state 6 = in 改成「父节点出口的原样继承」（不再每次重新进图）+ 落点按节点算，
 #           旧 in 里玩家全站在地图入口，不能再信
 # state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了
@@ -664,6 +665,41 @@ def save_view(view, layout: str = "default") -> bool:
         return False
 
 
+def read_conditions(game: dict | None) -> dict:
+    if not game:
+        return {}
+    path = stage_dir(game["www"]) / "conditions.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_condition(body: dict) -> bool:
+    with State.lock:
+        game = State.game
+        if not game or body.get("gameId") != game["id"]:
+            return False
+        node = next((n for n in State.graph["nodes"] if n["id"] == body.get("node")), None)
+        key, enabled, index = body.get("key"), body.get("enabled"), body.get("index")
+        if not node or not isinstance(enabled, bool) or not isinstance(index, int):
+            return False
+        if not isinstance(key, str) or not key.isdecimal() or index < 0:
+            return False
+        data = read_conditions(game)
+        data.setdefault(node["id"], {})[key] = {"enabled": enabled, "index": index}
+        path = stage_dir(game["www"]) / "conditions.json"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(data), encoding="utf-8")
+            temp.replace(path)
+            return True
+        except OSError:
+            return False
+
+
 def recent_path() -> Path:
     return data_dir() / "recent.json"
 
@@ -932,7 +968,7 @@ class Handler(SimpleHTTPRequestHandler):
                 from .graph import display_layout
 
                 graph = State.graph or {"nodes": [], "edges": [], "game": {}}
-                return self._json({**graph, **display_layout(graph)})
+                return self._json({**graph, **display_layout(graph), "conditions": read_conditions(State.game)})
             if path == "/api/ping":
                 return self._json({"ok": True, "app": APP_NAME, "version": APP_VERSION})
             if path == "/api/state":
@@ -1085,6 +1121,8 @@ class Handler(SimpleHTTPRequestHandler):
                 body = self._body_json()
                 recent_remove(str(body.get("root") or ""))
                 return self._json({"ok": True, "items": recent_prune()})
+            if path == "/api/condition":
+                return self._json({"ok": save_condition(self._body_json())})
             if path == "/api/view":
                 body = self._body_json()
                 layout = parse_qs(urlparse(self.path).query).get("layout", ["default"])[0]

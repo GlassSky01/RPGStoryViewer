@@ -70,6 +70,9 @@ class BranchBlock:
     key: int
     relation: str
     structure: int
+    command: str = ""
+    positive: bool = True
+    exhaustive: bool = False
     # 同一组共用首个判断的编号，保留各自的原始支路编号。
     case: tuple[int, int, str] | None = None
 

@@ -1,6 +1,8 @@
 """从 src/stage 运行 python -m unittest discover -s tests。"""
 
 import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from pathlib import Path
 
 from stage import graph, server
@@ -41,6 +43,17 @@ class ChoiceTests(unittest.TestCase):
         self.assertNotEqual(a[0]["id"], c[0]["id"])
         self.assertNotEqual(a[0]["structure"], c[0]["structure"])
 
+    def test_preview_condition_addresses(self):
+        self.game.common_events[1] = {"name": "repeat", "list": [
+            cmd(111, 0, 0, 1, 0), cmd(111, 1, 0, 2, 0), *say("a", 2),
+            cmd(0, 2), cmd(412, 1), cmd(0, 1), cmd(412), cmd(0),
+        ]}
+        calls = [cmd(117, 0, 1), cmd(117, 0, 1)]
+        a, b = self.blocks(calls)
+        self.assertEqual(a[0]["tests"], {"0.0": True, "0.1": True})
+        self.assertEqual(b[0]["tests"], {"1.0": True, "1.1": True})
+        self.assertFalse(a[0].get("required"))
+
     def test_partial_wrapper_keeps_depth(self):
         outer = [cmd(111, 0, 0, 1, 0)]
         inner = [cmd(111, 1, 0, 2, 0), *say("inside", 2), cmd(0, 2), cmd(412, 1)]
@@ -63,6 +76,9 @@ class ChoiceTests(unittest.TestCase):
                          ["条件", "否则如果", "否则如果", "否则"])
         self.assertEqual(len({path[0]["id"] for path in blocks}), 4)
         self.assertEqual(len({path[0]["structure"] for path in blocks}), 1)
+        self.assertTrue(blocks[-1][0]["required"])
+        self.assertEqual(list(blocks[2][0]["tests"].values()), [False, False, True])
+        self.assertEqual(list(blocks[-1][0]["tests"].values()), [False, False, False])
         chain.insert(4, cmd(121, 1, 7, 7, 0))
         self.assertEqual([len(path) for path in self.blocks(chain)], [1, 2, 2, 2])
 
@@ -78,6 +94,11 @@ class ChoiceTests(unittest.TestCase):
         self.assertEqual(len({p[0]["id"] for p in paths}), 1)
         self.assertEqual(len({p[1]["structure"] for p in paths}), 1)
         self.assertTrue(all(len(p) == 2 for p in paths))
+        self.assertTrue(all(path[1]["required"] for path in paths))
+        self.assertEqual(len(paths[-1][1]["tests"]), 2)
+        commands[4]["parameters"][3] = 29
+        self.assertFalse(any(path[1].get("required") for path in self.blocks(commands)))
+        commands[4]["parameters"][3] = 30
         commands[4]["parameters"][4] = 2  # ≤ 30 与中间区间共享端点
         self.assertTrue(all(len(p) == 1 for p in self.blocks(commands)))
 
@@ -92,6 +113,19 @@ class ChoiceTests(unittest.TestCase):
         for write in (cmd(122, 0, 1, 3, 0, 0, 10), cmd(355), cmd(117, 0, 1)):
             self.game.common_events[2]["list"] = [write]
             self.assertEqual(len(self.blocks(first + second)[0]), 1)
+
+    def test_saved_conditions_are_scoped_to_game_and_node(self):
+        with TemporaryDirectory() as folder:
+            game = {"id": "test", "www": Path(folder)}
+            graph_data = {"nodes": [{"id": "first"}, {"id": "second"}]}
+            with patch.object(server.State, "game", game), patch.object(server.State, "graph", graph_data):
+                record = dict(gameId="test", node="first", key="1", enabled=False, index=2)
+                self.assertTrue(server.save_condition(record))
+                self.assertTrue(server.save_condition(dict(record, node="second", enabled=True)))
+                self.assertFalse(server.save_condition(dict(record, gameId="other")))
+                saved = server.read_conditions(game)
+                self.assertEqual(saved["first"]["1"], {"enabled": False, "index": 2})
+                self.assertTrue(saved["second"]["1"]["enabled"])
 
     def test_nested_and_cancel(self):
         nodes = self.expand([
