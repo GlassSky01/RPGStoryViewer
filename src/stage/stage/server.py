@@ -42,7 +42,9 @@ BUNDLE_FORMAT = "rpgcg-stage-bundle"
 # bundle 17 = 保留原生选项窗口参数及子节点映射
 # bundle 18 = 标记同一条件结构的各条支路
 # bundle 19 = 条件预览的判断路径与必选标记
-BUNDLE_VERSION = 19
+# bundle 20 = 选项树按对应分支合并显示
+# bundle 21 = 分支树比较忽略开场主角定向
+BUNDLE_VERSION = 21
 # state 6 = in 改成「父节点出口的原样继承」（不再每次重新进图）+ 落点按节点算，
 #           旧 in 里玩家全站在地图入口，不能再信
 # state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了

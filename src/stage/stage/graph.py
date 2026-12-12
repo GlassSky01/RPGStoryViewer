@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -549,11 +550,67 @@ def _merge_duplicates(graph: Graph) -> None:
             (n.source or {}).get("event") or 0,
             (n.source or {}).get("page") or 0,
         ))
-        rep = members[0]
-        rep.group = [m.id for m in members]
-        for m in members[1:]:
-            m.hidden = True
-            m.rep = rep.id
+        _group_cards(members)
+
+
+def _group_cards(members: list[Node]) -> None:
+    rep = members[0]
+    rep.group = [m.id for m in members]
+    for m in members[1:]:
+        m.hidden = True
+        m.rep = rep.id
+
+
+def _comparison_segment(node: Node) -> list[dict]:
+    """仅比较根节点时跳过开场的主角定向路线，不修改回放指令。"""
+    segment = node.source["segment"]
+    if node.id != node.unit:
+        return segment
+    start = 0
+    while start < len(segment):
+        cmd = segment[start]
+        params = cmd.get("parameters") or []
+        if cmd["code"] != 205 or cmd.get("indent") or len(params) < 2 or params[0] != -1:
+            break
+        route = params[1]
+        if not isinstance(route, dict) or route.get("repeat"):
+            break
+        steps = [step["code"] for step in route.get("list", []) if step.get("code")]
+        if not steps or any(code not in (16, 17, 18, 19) for code in steps):
+            break
+        start += 1
+        # 505 是编辑器为这条路线写出的逐步副本。
+        while start < len(segment) and segment[start]["code"] == 505:
+            start += 1
+    return segment[start:] if start else segment
+
+
+def _merge_choice_trees(graph: Graph) -> None:
+    """按完整选项树合并显示。保留原始边、节点深度和回放父链。"""
+    trees: dict[str, list[Node]] = {}
+    for node in graph.nodes:
+        if node.source.get("hasChoices"):
+            trees.setdefault(node.unit, []).append(node)
+
+    groups = {}
+    for tree in trees.values():
+        tree.sort(key=lambda n: n.order)
+        root = tree[0].source
+        # 指令段包含无对白分支的动作。按相对路径比较，避免事件 ID 和落点影响匹配。
+        parts = []
+        for node in tree:
+            choice = node.source.get("choice") or {}
+            targets = [(idx, target[len(node.unit):]) for idx, target in choice.get("targets", {}).items()]
+            parts.append((node.id[len(node.unit):], node.branch, _comparison_segment(node),
+                          choice.get("params"), targets))
+        key = json.dumps([root.get("conditions"), root.get("trigger"), parts],
+                         sort_keys=True, ensure_ascii=False)
+        groups.setdefault(key, []).append(tree)
+
+    for matches in groups.values():
+        if len(matches) > 1:
+            for members in zip(*matches):
+                _group_cards(list(members))
 
 
 def _remap_edges(graph: Graph) -> None:
@@ -1407,6 +1464,7 @@ def build(game_root: str) -> Graph:
     for n in graph.nodes:
         n.pos = pos.get(n.id, {"depth": 0, "x": 0})  # type: ignore[attr-defined]
 
+    _merge_choice_trees(graph)
     graph.warnings = list(game.warnings) + list(interp.warnings)
     return graph
 

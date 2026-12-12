@@ -597,9 +597,14 @@
           if (id === grp.sel) o.selected = true;
           sel.appendChild(o);
         });
+        grp.picker = sel;
         sel.addEventListener('change', function (ev) {
           ev.stopPropagation();
-          grp.sel = this.value;
+          syncLocation(this.value);
+          var active = state.byId[state.sel];
+          if (active && n.source.hasChoices && state.repOf[active.unit] === n.unit) {
+            select(state.groups[state.repOf[active.id]].sel);
+          }
         });
         ['mousedown', 'click', 'pointerdown'].forEach(function (k) {
           sel.addEventListener(k, function (ev) { ev.stopPropagation(); });
@@ -1041,6 +1046,22 @@
     graphCards.forEach(function (g) { g.classList.toggle('sel', cards.has(g.dataset.id)); });
   }
 
+  // 同一棵树的各张卡按相同顺序保存位置，选中任意层时同步整棵树。
+  function syncLocation(id) {
+    var rep = state.repOf[id], group = state.groups[rep];
+    if (!group) return;
+    var index = group.ids.indexOf(id);
+    var root = state.byId[rep];
+    function update(g) {
+      g.sel = g.ids[index];
+      if (g.picker) g.picker.value = g.sel;
+    }
+    if (!root.source.hasChoices) return update(group);
+    Object.keys(state.groups).forEach(function (key) {
+      if (state.byId[key].unit === root.unit) update(state.groups[key]);
+    });
+  }
+
   // id 可以是「合并卡里选中的那一处」（hidden 节点）：面板/回放用它，
   // 高亮和镜头落到它的代表卡上。
   function select(id) {
@@ -1052,9 +1073,7 @@
       return;
     }
     var repId = n.rep || n.id;
-    if (state.groups[repId] && state.groups[repId].ids.indexOf(id) >= 0) {
-      state.groups[repId].sel = id;
-    }
+    syncLocation(id);
     state.sel = id;
     ensurePlayer();
     setPreviewPaused(false);

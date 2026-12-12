@@ -127,6 +127,50 @@ class ChoiceTests(unittest.TestCase):
                 self.assertEqual(saved["first"]["1"], {"enabled": False, "index": 2})
                 self.assertTrue(saved["second"]["1"]["enabled"])
 
+    def test_only_ignore_initial_player_facing(self):
+        def route(target, *codes):
+            steps = [{"code": code} for code in codes]
+            return [cmd(205, 0, target, {"list": steps + [{"code": 0}]}),
+                    *(cmd(505, 0, step) for step in steps)]
+
+        lines = say("same")
+        facing = route(-1, 19)
+        original = facing + lines
+        node = graph.Node("a", "a", 0, source={"segment": original})
+        self.assertEqual(graph._comparison_segment(node), lines)
+        self.assertEqual(node.source["segment"], facing + lines)
+        for segment in (lines + facing, route(2, 19) + lines, route(-1, 19, 1) + lines):
+            node.source["segment"] = segment
+            self.assertEqual(graph._comparison_segment(node), segment)
+        child = graph.Node("a-c1", "a", 1, source={"segment": original})
+        self.assertEqual(graph._comparison_segment(child), original)
+
+    def test_merge_only_complete_matching_choice_trees(self):
+        def page(switch):
+            return [
+                *say("same"), cmd(102, 0, ["go"]), cmd(402, 0, 0),
+                cmd(102, 1, ["yes", "no"]), cmd(402, 1, 0),
+                cmd(121, 2, switch, switch, 0), cmd(0, 2),
+                cmd(402, 1, 1), cmd(0, 2), cmd(404, 1), cmd(0, 1), cmd(404), cmd(0),
+            ]
+
+        pages = {"a": page(1), "b": page(1), "c": page(2)}
+        self.graph.nodes = [
+            graph.Node(key, key, 0, source={"map": 1, "event": i, "evy": i, "hasChoices": True})
+            for i, key in enumerate(pages, 1)
+        ]
+        graph._expand_choices(self.graph, pages)
+        before = server.node_parents(graph.to_payload(self.graph))
+        graph._merge_choice_trees(self.graph)
+        by_id = {node.id: node for node in self.graph.nodes}
+        for suffix in ("", "-c1", "-c1-c1", "-c1-c2"):
+            self.assertEqual(by_id["a" + suffix].group, ["a" + suffix, "b" + suffix])
+            self.assertEqual(by_id["b" + suffix].rep, "a" + suffix)
+            self.assertTrue(by_id["b" + suffix].hidden)
+            self.assertFalse(by_id["c" + suffix].hidden)
+        self.assertEqual(by_id["b-c1"].source["choice"]["targets"]["0"], "b-c1-c1")
+        self.assertEqual(before, server.node_parents(graph.to_payload(self.graph)))
+
     def test_nested_and_cancel(self):
         nodes = self.expand([
             *say("before"), cmd(102, 0, ["same", "same"]), cmd(402, 0, 0),
