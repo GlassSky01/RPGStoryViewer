@@ -66,6 +66,15 @@ class Picture:
 
 
 @dataclass
+class BranchBlock:
+    key: int
+    relation: str
+    structure: int
+    # 同一组共用首个判断的编号，保留各自的原始支路编号。
+    case: tuple[int, int, str] | None = None
+
+
+@dataclass
 class Line:
     """一条对话（= 游戏里一次「按空格继续」）。"""
 
@@ -80,6 +89,9 @@ class Line:
     hard_break_before: bool = False  # 之前发生了换图/转场，必须切段
     followed_by_choice: bool = False  # 这句之后立刻出选项（作者常用「看图→问一句」的换装确认）
     src: dict = field(default_factory=dict)  # 来源定位
+
+    # 每层支路的独立编号、与下一层的显示关系。原始 branch 保持不变。
+    branch_blocks: list[BranchBlock] = field(default_factory=list)
 
     @property
     def sig(self) -> tuple[str, ...]:

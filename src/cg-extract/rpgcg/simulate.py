@@ -16,7 +16,7 @@ from collections import Counter
 from typing import Any, Iterable, Optional
 
 from . import opcodes as op
-from .model import GameData, Line, Picture
+from .model import BranchBlock, GameData, Line, Picture
 
 MAX_INLINE_DEPTH = 6
 
@@ -48,15 +48,17 @@ class Interpreter:
 
     # ------------------------------------------------------------------ 公开
 
-    def run(self, cmds: list[dict], ctx: dict) -> list[Line]:
+    def run(self, cmds: list[dict], ctx: dict, *, initial_pics=None) -> list[Line]:
         """跑一个「执行单元」（一页事件 / 一个公共事件），返回对话行。"""
         self.lines = []
-        self.pics = {}
+        self.pics = {k: pic.clone() for k, pic in (initial_pics or {}).items()}
         self.pending_comments = []
         self.pending_balloons = []
         self.pending_se = []
         self.pending_break = False
         self.branch = []
+        self.branch_blocks = []
+        self.block_id = 0
         self.ctx = ctx
         self.ce_names = []
         self.ce_stack = []
@@ -82,6 +84,7 @@ class Interpreter:
             se=list(self.pending_se),
             comments=list(self.pending_comments),
             branch=list(self.branch),
+            branch_blocks=list(self.branch_blocks),
             hard_break_before=self.pending_break,
             src=src,
         )
@@ -101,6 +104,7 @@ class Interpreter:
         回放时拿去定位就会指到别的指令上（跳转会乱跑）。
         """
         cmds = list(cmds or [])
+        siblings = []
         i = 0
         n = len(cmds)
         while i < n:
@@ -203,10 +207,18 @@ class Interpreter:
             if code == op.IF:
                 end = self._find_end_if(cmds, i, indent)
                 branches = self._split_if(cmds, i, end, indent)
+                structure = self.block_id + 1
+                if self.branch_blocks and self.branch_blocks[-1].relation == "else-if":
+                    structure = self.branch_blocks[-1].structure
                 for label, sub, off in branches:
-                    self.branch.append(label)
-                    self._walk(sub, depth + 1, base + off)
-                    self.branch.pop()
+                    relation = ""
+                    is_else = off != i + 1
+                    if off + len(sub) == end and self._wraps_if(sub, indent + 1, allow_else=is_else):
+                        relation = "else-if" if is_else else "and"
+                    before = len(self.lines)
+                    block = self._walk_branch(label, sub, depth, base + off, structure, relation)
+                    if not is_else and off + len(sub) == end and len(self.lines) > before:
+                        siblings.append((i, end, block))
                 i = end + 1
                 continue
 
@@ -268,6 +280,85 @@ class Interpreter:
 
             self.ignored_codes[code] += 1
             i += 1
+
+        if len(siblings) > 1:
+            self._group_ranges(cmds, siblings)
+
+    def _group_ranges(self, cmds, siblings):
+        """按原始指令位置识别连续判断，整组互斥时才标记为同一变量的分支。"""
+        group = []
+        previous_end = -1
+        variable = None
+
+        def finish():
+            if len(group) < 2:
+                return
+            ordered = sorted((lo, hi) for _, lo, hi in group)
+            if any(a[1] >= b[0] for a, b in zip(ordered, ordered[1:])):
+                return
+            for block, lo, hi in group:
+                block.case = (group[0][0].key, variable, _range_label(lo, hi))
+
+        for start, end, block in siblings:
+            interval = self._interval(cmds, start, end)
+            if not interval or start != previous_end + 1 or variable != interval[0]:
+                finish()
+                group.clear()
+            if interval:
+                variable, lo, hi = interval
+                group.append((block, lo, hi))
+            previous_end = end
+        finish()
+
+    def _interval(self, cmds, start, end):
+        # RPG Maker 的数字变量按整数存储，开区间可转换成相邻整数的闭区间。
+        lo, hi = float("-inf"), float("inf")
+        variable = None
+        body = cmds[start:end + 1]
+        while body:
+            head = body[0]
+            params = head.get("parameters") or []
+            if len(params) < 5 or params[0] != 1 or params[2] != 0:
+                return None
+            _, key, _, value, cmp = params[:5]
+            if not isinstance(value, int) or cmp not in (0, 1, 2, 3, 4):
+                return None
+            if variable is not None and key != variable:
+                return None
+            variable = key
+            if cmp in (0, 1, 3):
+                lo = max(lo, value + (cmp == 3))
+            if cmp in (0, 2, 4):
+                hi = min(hi, value - (cmp == 4))
+            if lo > hi or body[-1]["code"] != op.END_IF:
+                return None
+            body = [c for c in body[1:-1] if c["code"]]
+            if not self._wraps_if(body, head.get("indent", 0) + 1):
+                break
+        if self._may_write_variable(body, variable, set()):
+            return None
+        return variable, lo, hi
+
+    def _may_write_variable(self, commands, key, seen):
+        for cmd in commands:
+            code = cmd["code"]
+            p = cmd.get("parameters") or []
+            if code == op.COMMON_EVENT:
+                event = self.game.common_events.get(p[0]) if p else None
+                if not event or p[0] in seen:
+                    return True
+                if self._may_write_variable(event.get("list", []), key, seen | {p[0]}):
+                    return True
+            if code == 122 and (len(p) < 4 or p[0] <= key <= p[1] or p[3] == 4):
+                return True
+            if code in (103, 104, 285) and (not p or p[0] == key):
+                return True
+            if code in (op.SCRIPT, op.SCRIPT_CONT, 356, 357) or (code == op.IF and p and p[0] == 12):
+                return True
+            if code == op.SET_MOVE_ROUTE and len(p) > 1 and isinstance(p[1], dict):
+                if any(step.get("code") == 45 for step in p[1].get("list", [])):
+                    return True
+        return False
 
     # ------------------------------------------------------------------ 开关
 
@@ -437,6 +528,28 @@ class Interpreter:
                 depth -= 1
         return None
 
+    def _walk_branch(self, label, commands, depth, base, structure, relation=""):
+        self.block_id += 1
+        self.branch.append(label)
+        block = BranchBlock(self.block_id, relation, structure)
+        self.branch_blocks.append(block)
+        try:
+            self._walk(commands, depth + 1, base)
+        finally:
+            self.branch_blocks.pop()
+            self.branch.pop()
+        return block
+
+    @classmethod
+    def _wraps_if(cls, commands, indent, *, allow_else=False):
+        # RPG Maker 用 0 结束支路。任何其他同级指令都会阻止合并。
+        body = [c for c in commands if c.get("code")]
+        if not body or body[0]["code"] != op.IF or body[0].get("indent") != indent:
+            return False
+        return (body[-1]["code"] == op.END_IF and body[-1].get("indent") == indent
+                and cls._find_end_if(body, 0, indent) == len(body) - 1
+                and (allow_else or not any(c["code"] == op.ELSE and c.get("indent") == indent for c in body)))
+
     @staticmethod
     def _find_end_if(cmds: list[dict], start: int, indent: int) -> int:
         depth = 0
@@ -509,6 +622,7 @@ class Interpreter:
         if not idxs:
             return end + 1
 
+        structure = self.block_id + 1
         for k, j in enumerate(idxs):
             stop = idxs[k + 1] if k + 1 < len(idxs) else end
             code = int(cmds[j].get("code", 0))
@@ -520,9 +634,7 @@ class Interpreter:
                 except (IndexError, TypeError, ValueError):
                     ci = k
                 label = f"选项：{texts[ci] if 0 <= ci < len(texts) else f'#{ci}'}"
-            self.branch.append(label)
-            self._walk(cmds[j + 1 : stop], depth + 1, base + j + 1)
-            self.branch.pop()
+            self._walk_branch(label, cmds[j + 1 : stop], depth, base + j + 1, structure)
         return end + 1
 
 
@@ -571,6 +683,16 @@ def _describe_condition(params: list) -> str:
     except (IndexError, TypeError, ValueError):
         pass
     return f"条件类型 {kind}"
+
+
+def _range_label(lo, hi):
+    if lo == hi:
+        return f"= {lo}"
+    if lo == float("-inf"):
+        return f"≤ {hi}"
+    if hi == float("inf"):
+        return f"≥ {lo}"
+    return f"{lo} ～ {hi}"
 
 
 def _cmp(op_code: int) -> str:

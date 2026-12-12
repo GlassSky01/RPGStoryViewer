@@ -547,6 +547,30 @@
       };
     }
 
+    // 101 可能吸收后面的 102。等原生指令和插件完成选项设置后再接管跳转。
+    function bindChoice(it) {
+      if (!$gameMessage.isChoice()) return;
+      var cmd = it._list[it._index - 1];
+      if (!cmd || cmd.code !== 102) return;
+      if (S.step || cmd.stageChoice) {
+        S.ff = false;
+        S.step = false;
+        if (S.playing) play(false);
+      }
+      if (!cmd.stageChoice || it !== S.active) return;
+      var node = S.node, tok = S.tok, original = $gameMessage._choiceCallback;
+      var indent = it._indent;
+      $gameMessage.setChoiceCallback(function (index) {
+        if (S.node !== node || S.tok !== tok) return;
+        if (original) original.call(this, index);
+        var selected = it._branch[indent];
+        var target = node.source.choice.targets[selected == null ? index : selected];
+        if (target) window.parent.postMessage({
+          type: 'stage', kind: 'choice', node: node.id, target: target
+        }, '*');
+      });
+    }
+
     var origExec = Game_Interpreter.prototype.executeCommand;
     Game_Interpreter.prototype.executeCommand = function () {
       // 117 调公共事件时，真正的指令跑在子解释器里；判定要顺着解释器栈找
@@ -593,22 +617,17 @@
       }
 
       if (S.phase !== 'prefix') {
-        // 预览阶段：选项自动选第 0 个。面板里点不到引擎的选项窗口，
-        // 不自动选就会卡在那个 102 上，后面整段都播不出来。
         var c0 = this._list[this._index];
-        if (c0 && (c0.code === 402 || c0.code === 403)) {
-          // 选项紧跟对话时，MV 的 command101 会顺手 setupChoices，
-          // 我们永远看不到 102，_branch 也就一直是空 → 402 会把所有支路都跳过，
-          // 表现就是「一直跑到节点结束」。这里按 pickChoice 补上分支号。
-          var bi = c0.indent || 0;
-          if (this._branch[bi] === undefined || this._branch[bi] === null) {
-            this._branch[bi] = S.pickChoice || 0;
-          }
-        }
-        if (c0 && c0.code === 102) {
-          this._branch[c0.indent || 0] = S.pickChoice || 0;
+        if (c0 && c0.code === 102 && S.ff && !S.step && !c0.stageChoice) {
+          this._branch[c0.indent || 0] = 0;
           this._index++;
           return true;
+        }
+        if (c0 && c0.code === 102) {
+          var before = this._index;
+          var result102 = origExec.call(this);
+          if (before !== this._index) bindChoice(this);
+          return result102;
         }
         if (c0 && c0.code === 101) {
           var dp0 = depthOf(this);
@@ -633,7 +652,10 @@
           var r0 = origExec.call(this);
           // command101 在消息还没空出来时会「不推进下标」原地重试，
           // 只有下标真的变了才算这一句被执行过
-          if (this._index !== ci0) afterLine(dp0, ci0);
+          if (this._index !== ci0) {
+            bindChoice(this);
+            afterLine(dp0, ci0);
+          }
           return r0;
         }
         return origExec.call(this);
@@ -1168,6 +1190,7 @@
   // ---------------------------------------------------------------- 回放
 
   function pageListFor(node) {
+    if (node.source && node.source.segment) return node.source.segment;
     var src = node.source || {};
     if (src.commonId) {
       var ce = window.$dataCommonEvents && $dataCommonEvents[src.commonId];
@@ -1204,8 +1227,12 @@
     if (S.unit && S.unit.id === node.id && S.unit.list) return S.unit.list;
     var page = pageListFor(node);
     if (!page) return null;
+    if (node.source.choice) {
+      var choice = { code: 102, indent: 0, parameters: node.source.choice.params, stageChoice: true };
+      page = page.slice(0, -1).concat(choice, page[page.length - 1]);
+    }
     var ceList = null;
-    if (page[0] && page[0].code === 117) {
+    if (!node.source.segment && page[0] && page[0].code === 117) {
       var only = true;
       for (var i = 0; i < page.length; i++) {
         var c = page[i];
@@ -1298,7 +1325,7 @@
   // Window_Message.update 的循环会在 updateInput 那一步直接 return，
   // 永远走不到 canStart()——下一个对话框就再也不开（跳转后「一句都不显示」）。
   function closeSubWindows(mw) {
-    ['_choiceWindow', '_numberWindow', '_itemWindow', '_goldWindow'].forEach(function (k) {
+    ['_choiceWindow', '_choiceListWindow', '_numberWindow', '_itemWindow', '_goldWindow'].forEach(function (k) {
       var w = mw[k];
       if (!w) return;
       try { w.active = false; } catch (e) {}
@@ -1559,7 +1586,7 @@
         // 落点再算一遍：快照里的玩家位置是生成时按当时规则摆的，规则改了旧快照
         // 会留着老位置（隐形踩点格站到背后一格、或者站进卡车集装箱里）。
         // 对新鲜快照这一步是幂等的。
-        placeByLanding(node);
+        if (!node.source.choiceParent) placeByLanding(node);
         stopReplay();
         hardClearMessage(true);
         var it = new Game_Interpreter();
@@ -1934,7 +1961,7 @@
   // ---------------------------------------------------------------- 控制
 
   function next() {
-    if (S.paused) return;
+    if (S.paused || (window.$gameMessage && $gameMessage.isChoice())) return;
     if (S.mode === 'event') {
       // 上一句是「引擎走不到、静态摆出来」的：接着静态往下摆，
       // 别因为合成解释器已经跑完就直接收尾（用户会觉得「又走到头了」）。
@@ -2152,6 +2179,12 @@
         S.active = null;
         var src = node.source || {};
 
+        if (src.choiceParent && !node.state) {
+          S.error = '选项前的场景尚未生成，请先生成父节点';
+          notify('error');
+          endGo();
+          return;
+        }
         S.mode = src.startCmd === undefined || src.startCmd === null ? 'state' : 'event';
 
         (src.needs || []).forEach(function (id) {
@@ -2493,7 +2526,7 @@
           next();
         };
 
-        // 一个节点 = 一个事件页：都拍「入口」，有后续依赖的节点还要跑完拍「出口」。
+        // 每个事件页或选项段都拍「入口」，有后续依赖的节点还要跑完拍「出口」。
         // 子节点拿父节点的出口当起点，所以每一页在全游戏里只真跑一次，
         // 相对的移动路线不会被上一层再叠一遍。
         //
@@ -2514,6 +2547,8 @@
           S.genCb = null;          // 整页跑法自己收尾，不走到站钩子
           stopReplay();
           S.active = null;
+          // 同一事件的后续段保留选择前的地图、角色位置、开关和图片。
+          if (src.choiceParent) return beginUnitRun();
           var arrive = function (syntheticTransfer) {
             if (tok !== S.tok) return;
             (src.needs || []).forEach(function (id) {
@@ -2558,7 +2593,7 @@
             finish('no-page', null);
             return;
           }
-          S.in = snap();
+          S.in = node.source.choiceParent ? j.parentState : snap();
           if (j.needsExit === false) {
             S.ff = false;
             S.phase = 'idle';
@@ -2567,7 +2602,7 @@
             return;
           }
           stopReplay();
-          $gameScreen.clearPictures();
+          if (!node.source.choiceParent) $gameScreen.clearPictures();
           S.active = null;
           S.msgCount = 0;
           S.target = 0;
@@ -2648,6 +2683,9 @@
           setTimeout(waitUnit, 50);
         };
 
+        if (node.source.choiceParent && j.parentState && !j.needsExit) {
+          return finish(null, { in: j.parentState });
+        }
         if (j.parentState) {
           applySnapshot(j.parentState, function (prepErr) {
             begin(prepErr);

@@ -25,7 +25,6 @@ from urllib.parse import parse_qs, unquote, urlparse
 APP_NAME = "RPG剧情图"
 APP_VERSION = "1.0.0"
 BUNDLE_FORMAT = "rpgcg-stage-bundle"
-BUNDLE_VERSION = 6
 # bundle 5 = 每句多带 cmd/dp（跳转靠指令下标而不是句子序号）
 # bundle 6 = cmd 改成「原表里的绝对下标」（分支里的句子以前记的是分支内序号）
 # 节点定义变了（整页合并、状态拆成 in/out）就加 1，老快照会被丢掉重跑
@@ -36,7 +35,13 @@ BUNDLE_VERSION = 6
 # bundle 10 = 识别共享开关的自动事件之间的传送顺序
 # bundle 11 = 独立公共事件记录数据库 ID 和预览所需的上下文
 # bundle 12 = 有图像的踩点事件按页优先级选落点
-BUNDLE_VERSION = 12
+# bundle 13 = 玩家选项拆分为独立指令段
+# bundle 14 = 对白条件块的独立编号及显示层级
+# bundle 15 = 展平仅包裹条件块的否则分支
+# bundle 16 = 同一变量的互斥区间分组
+# bundle 17 = 保留原生选项窗口参数及子节点映射
+# bundle 18 = 标记同一条件结构的各条支路
+BUNDLE_VERSION = 18
 # state 6 = in 改成「父节点出口的原样继承」（不再每次重新进图）+ 落点按节点算，
 #           旧 in 里玩家全站在地图入口，不能再信
 # state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了
@@ -44,7 +49,8 @@ BUNDLE_VERSION = 12
 # state 12 = MV 换图等待读取完成，重跑受影响的前置页和继承链
 # state 13 = 恢复同图传送朝向，重跑受影响的传送、串图和错误地图快照
 # state 14 = 重跑改为站在事件格上的踩点及其后续节点
-STATE_VERSION = 14
+# state 15 = 分支共用选择前的出口，重新计算下游继承链
+STATE_VERSION = 15
 GAME_PICKER_LOCK = threading.Lock()
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -348,6 +354,7 @@ def node_sig(node: dict) -> str:
             src.get("needs"),
             src.get("turns_on"),
             node.get("lineCount"),
+            src.get("segment"),
         ],
         ensure_ascii=False,
         sort_keys=True,
@@ -1137,6 +1144,11 @@ class Handler(SimpleHTTPRequestHandler):
                                    for ext in (".png", ".png_", ".rpgmvp"))
                     ]
                 st = State.states.get(node_id)
+                if src.get("choiceParent"):
+                    parent = State.states.get(src["choiceParent"]) or {}
+                    if parent.get("out"):
+                        out["state"] = parent["out"]
+                        return self._json(out)
                 if st:
                     # 预览用入口快照：节点起点那一刻的世界
                     out["state"] = st.get("in") or st

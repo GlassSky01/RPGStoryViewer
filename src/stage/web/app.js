@@ -1080,29 +1080,85 @@
     history.replaceState(null, '', '#node=' + encodeURIComponent(id));
   }
 
-  function renderText(n) {
-    var box = $('#text');
-    box.innerHTML = '';
+  function addBranchTitle(parent, choice) {
+    var title = document.createElement('div');
+    title.className = 'block-label branch-title' + (choice ? ' choice-title' : '');
+    title.textContent = choice ? '玩家选择' : '条件判断';
+    parent.appendChild(title);
+  }
+
+  function renderLines(box, n) {
+    var stack = [];
     n.lines.forEach(function (ln, i) {
+      var blocks = ln.blocks || [];
+      var shared = 0;
+      while (shared < stack.length && shared < blocks.length && stack[shared].id === blocks[shared].id) shared++;
+      stack.length = shared;
+      var parent = shared ? stack[shared - 1].element : box;
+      for (var level = shared; level < blocks.length; level++) {
+        var group = document.createElement('section');
+        group.className = 'dialogue-block';
+        var structure = blocks[level].structure;
+        var choice = blocks[level].label.startsWith('选项：');
+        if (structure != null) {
+          group.dataset.structure = structure;
+          var sibling = parent.lastElementChild;
+          if (sibling && sibling.dataset.structure === String(structure)) group.classList.add('connected');
+          else if (!parent.classList.contains('range-group')) addBranchTitle(parent, choice);
+        }
+        // 负编号是互斥区间的公共标题，不增加条件层级。
+        if (blocks[level].id < 0) group.classList.add('range-group');
+        var heading = document.createElement('div');
+        heading.className = 'block-label';
+        heading.textContent = blocks[level].label;
+        if (choice) {
+          group.classList.add('choice-block');
+          heading.textContent = '◆ ' + blocks[level].label;
+        }
+        group.appendChild(heading);
+        parent.appendChild(group);
+        stack.push({ id: blocks[level].id, element: group });
+        parent = group;
+      }
       var d = document.createElement('div');
       d.className = 'lb';
       d.dataset.i = i;
       var html = '';
       if (ln.c && ln.c.length) html += '<span class="cm">' + esc(ln.c.join('\n')) + '</span>';
-      if (ln.b && ln.b.length) html += '<span class="br">（分支：' + esc(ln.b.join(' › ')) + '）</span>';
       html += esc((ln.t || []).join('\n') || '（旁白）');
       d.innerHTML = html;
       d.onclick = function () { jumpLine(i); };
-      box.appendChild(d);
+      parent.appendChild(d);
     });
-    // 最后一句下面的占位块：点它回到「整页跑完」那一刻的缓存。
-    // 下标用 lines.length（比最后一句大 1），驱动那边单独认这个哨兵。
-    var end = document.createElement('div');
-    end.className = 'lb end';
-    end.dataset.i = n.lines.length;
-    end.textContent = '（本节点结束）';
-    end.onclick = function () { jumpLine(n.lines.length); };
-    box.appendChild(end);
+  }
+
+  function renderText(n) {
+    var box = $('#text');
+    box.innerHTML = '';
+    box.scrollTop = 0;
+    renderLines(box, n);
+    var options = state.edges.filter(function (e) { return e.kind === 'branch' && e.from === n.id; });
+    if (options.length) {
+      addBranchTitle(box, true);
+    } else {
+      var end = document.createElement('div');
+      end.className = 'lb end';
+      end.dataset.i = n.lines.length;
+      end.textContent = '（本节点结束）';
+      end.onclick = function () { jumpLine(n.lines.length); };
+      box.appendChild(end);
+    }
+    options.forEach(function (edge, index) {
+      if (!state.byId[edge.to]) return;
+      var group = document.createElement('section');
+      group.className = index ? 'choice-block connected' : 'choice-block';
+      var option = document.createElement('button');
+      option.className = 'choice-link';
+      option.textContent = '◆ 选项 ' + edge.label + ' → ' + edge.to;
+      option.onclick = function () { select(edge.to); };
+      group.appendChild(option);
+      box.appendChild(group);
+    });
     highlight(0);
   }
 
@@ -1114,7 +1170,7 @@
 
   function highlight(i) {
     state.curLine = i;
-    document.querySelectorAll('#text .lb').forEach(function (d) {
+    document.querySelectorAll('#text .lb[data-i]').forEach(function (d) {
       d.classList.toggle('on', +d.dataset.i === i);
     });
   }
@@ -1195,6 +1251,12 @@
     // 报 booted/ready，把节点显示搅乱
     var pf = document.getElementById('player');
     if (pf && e.source && e.source !== pf.contentWindow) return;
+    if (d.kind === 'choice') {
+      if (state.sel === d.node && state.edges.some(function (edge) {
+        return edge.kind === 'branch' && edge.from === d.node && edge.to === d.target;
+      })) select(d.target);
+      return;
+    }
     if (d.kind === 'missingCharacter') {
       missingCharacters.add(d.name + '.png');
       clearTimeout(characterToastTimer);

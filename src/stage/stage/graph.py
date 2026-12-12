@@ -1,10 +1,6 @@
 """把执行单元切成节点，并连成有向图。
 
-节点 = 一段连续对话（默认 8~14 句），切分依据：
-  * 分支路径变化
-  * 作者写的 ★ / 〇 / 《 场景标记
-  * 场所移动 / 淡出 这类硬转场
-  * 长度上限
+事件页按玩家选项拆分。公共前缀只执行一次，汇合后的指令沿各分支独立运行。
 
 边 = 控制流：
   * 同一条分支内的顺序
@@ -31,6 +27,31 @@ _SCENE_MARK = re.compile(r"^[★☆〇○●◎《【\[]")
 
 
 # --------------------------------------------------------------------------- 模型
+
+
+def _display_blocks(line: Line) -> list[dict]:
+    blocks = []
+    previous = ""
+    for label, block in zip(line.branch, line.branch_blocks):
+        key, relation = block.key, block.relation
+        if previous == "range":
+            previous = "range" if relation == "and" else ""
+            continue
+        if block.case:
+            group, variable, case = block.case
+            blocks.append({"id": -group, "label": f"根据变量 {variable}"})
+            blocks.append({"id": key, "label": case, "structure": group})
+            previous = "range" if relation == "and" else ""
+            continue
+        if relation != "else-if":
+            if previous == "and":
+                blocks[-1]["label"] += " 且 " + label.removeprefix("条件：")
+            else:
+                if previous == "else-if":
+                    label = "否则如果：" + label[3:] if label.startswith("条件：") else "否则"
+                blocks.append({"id": key, "label": label, "structure": block.structure})
+        previous = relation
+    return blocks
 
 
 @dataclass
@@ -88,6 +109,7 @@ class Node:
                     "t": list(ln.text),
                     "c": list(ln.comments),
                     "b": list(ln.branch),
+                    "blocks": _display_blocks(ln),
                     "p": [p.to_dict() for p in ln.pics],
                     "balloon": list(ln.balloon),
                 }
@@ -120,15 +142,7 @@ def _split_unit(
     entry: dict | None = None,
     cmds: list[dict] | None = None,
 ) -> list[Node]:
-    """一个执行单元（地图/事件/页）= 一个节点。
-
-    以前按 14 句硬切，切点会落在句子中间，于是：
-      * 回放到末尾会多播一句（下一节点的第一句），看起来像是重复；
-      * 子节点要从第 0 条重跑前缀，而父快照里父段已经跑过了，
-        相对的移动路线（205）就被叠加执行，NPC 一遍遍走到地图边界。
-    整页一个节点之后，节点边界就是作者自己的边界，这两个问题一起消失。
-    代价是一个节点可能很长（这个游戏最长 87 句），用场景标记当标题。
-    """
+    """先保留整页，待跨页关系确定后再拆分选项。"""
     if not lines:
         return []
     node = Node(
@@ -512,6 +526,8 @@ def _merge_duplicates(graph: Graph) -> None:
     """
     groups: dict[tuple, list[Node]] = {}
     for n in graph.nodes:
+        if n.source.get("hasChoices"):
+            continue
         groups.setdefault(_dup_key(n), []).append(n)
 
     for members in groups.values():
@@ -645,6 +661,7 @@ def _build_switch_edges(graph: Graph, unit_info) -> None:
             "from": src_node.id,
             "to": target.id,
             "kind": "switch",
+            "switchId": sw,
             "label": f"开关{sw}开启" + (f"（经 {hops} 跳无台词页）" if hops else ""),
         }
         units = []
@@ -1216,6 +1233,121 @@ def _fix_landing(graph: Graph, unit_info) -> None:
                 break
 
 
+def _choice_commands(game, commands, stack=()):
+    """只展开有选项的公共事件，其余调用保留原生解释器层级。"""
+    result = []
+    for cmd in commands:
+        if cmd["code"] == 117 and not cmd.get("indent") and cmd.get("parameters"):
+            key = cmd["parameters"][0]
+            if key not in stack and len(stack) < 16:
+                body = (game.common_events.get(key) or {}).get("list", [])
+                if body and any(c["code"] == 102 for c in _common_commands(game, key, set())):
+                    inner = _choice_commands(game, body, stack + (key,))
+                    if any(c["code"] == 102 and not c.get("indent") for c in inner):
+                        result.extend(inner[:-1] if inner[-1]["code"] == 0 else inner)
+                        continue
+        result.append(cmd)
+    return result
+
+
+def _choice_parts(commands):
+    """只在当前执行层切开，不能把条件块内未经判定的选项提升为必选。"""
+    for start, cmd in enumerate(commands):
+        if cmd["code"] != 102 or cmd.get("indent"):
+            continue
+        markers = []
+        for end in range(start + 1, len(commands)):
+            row = commands[end]
+            if row.get("indent"):
+                continue
+            if row["code"] in (402, 403):
+                markers.append(end)
+            elif row["code"] == 404:
+                options = []
+                labels = (cmd.get("parameters") or [[]])[0] or []
+                for i, at in enumerate(markers):
+                    marker = commands[at]
+                    if marker["code"] == 403:
+                        idx = -2
+                        label = "取消"
+                    else:
+                        idx = (marker.get("parameters") or [i])[0]
+                        if not isinstance(idx, int) or not 0 <= idx < len(labels):
+                            return commands, []
+                        label = f"{idx + 1}. {labels[idx]}"
+                    stop = markers[i + 1] if i + 1 < len(markers) else end
+                    body = [dict(c, indent=max(0, c.get("indent", 0) - 1))
+                            for c in commands[at + 1:stop]]
+                    if body and body[-1]["code"] == 0:
+                        body.pop()
+                    options.append((idx, label, body + commands[end + 1:]))
+                if options:
+                    return commands[:start], options
+                break
+    return commands, []
+
+
+def _expand_choices(graph, pages):
+    """每条路径保留自己的汇合段，避免用兄弟分支的出口作为入口。"""
+    exits = {}
+    branches = []
+    interp = Interpreter(graph.game)
+    for root in list(graph.nodes):
+        if root.id not in pages:
+            continue
+        queue = [(root, pages[root.id], set(), {})]
+        leaves = []
+        for node, commands, inherited, pictures in queue:
+            if node.branch:
+                commands = _choice_commands(graph.game, commands)
+            prefix, options = _choice_parts(commands)
+            if len(queue) + len(options) > 256:
+                graph.game.warnings.append(f"{node.id} 选项路径过多，剩余部分保留原事件")
+                prefix, options = commands, []
+            segment = list(prefix)
+            if not segment or segment[-1]["code"] != 0 or segment[-1].get("indent"):
+                segment.append({"code": 0, "indent": 0, "parameters": []})
+            node.lines = interp.run(segment, node.source, initial_pics=pictures)
+            switches = inherited | set(interp.switch_writes)
+            node.source["segment"] = segment
+            node.source["turns_on"] = sorted(switches)
+            _refresh(node)
+            if node.branch:
+                node.title = node.branch[-1]
+            elif not node.lines:
+                node.title = "选择 · " + root.id
+            if not options:
+                leaves.append(node)
+                continue
+            # 生成只执行 segment，预览额外使用原生 102 的窗口参数。
+            choice = {"params": commands[len(prefix)]["parameters"], "targets": {}}
+            for i, (idx, label, rest) in enumerate(options, 1):
+                source = dict(root.source, replayParent=node.id, choiceParent=node.id)
+                source.pop("segment", None)
+                source.pop("choice", None)
+                child = Node(id=f"{node.id}-c{i}", unit=root.unit, order=len(queue),
+                             branch=node.branch + [label], source=source)
+                choice["targets"][str(idx)] = child.id
+                graph.nodes.append(child)
+                branches.append({"from": node.id, "to": child.id, "kind": "branch", "label": label})
+                queue.append((child, rest, switches, interp.pics))
+            node.source["choice"] = choice
+        exits[root.id] = leaves
+
+    edges = []
+    for edge in graph.edges:
+        leaves = exits.get(edge["from"])
+        if not leaves or edge["kind"] not in ("page", "switch"):
+            edges.append(edge)
+            continue
+        switch = edge.get("switchId")
+        for leaf in leaves:
+            if switch is not None and switch not in leaf.source["turns_on"]:
+                continue
+            edges.append({**edge, "from": leaf.id})
+    graph.edges = edges + branches
+
+
 def build(game_root: str) -> Graph:
     game = detect_mod.detect(game_root)
     loaders.load(game)
@@ -1224,6 +1356,7 @@ def build(game_root: str) -> Graph:
     graph = Graph(game=game)
 
     unit_info: list[tuple[str, dict, list[Line], set[int]]] = []
+    pages = {}
     entries = _map_entries(game)
     for idx, (ctx, cmds, page) in enumerate(_iter_units(game)):
         unit_key = _unit_key(ctx, idx)
@@ -1241,6 +1374,11 @@ def build(game_root: str) -> Graph:
                 face = _face_hint(game, ctx, cmds)
                 if face:
                     made[0].source["face"] = face
+            if ctx.get("map"):
+                commands = _choice_commands(game, cmds)
+                if _choice_parts(commands)[1]:
+                    pages[unit_key] = commands
+                    made[0].source["hasChoices"] = True
             graph.nodes.extend(made)
 
     _build_edges(graph)
@@ -1256,6 +1394,7 @@ def build(game_root: str) -> Graph:
     # 跨地图的落点改成「父页 201 的目标格」（走门，不是床上）
     _fix_landing(graph, unit_info)
 
+    _expand_choices(graph, pages)
     pos = _layout(graph)
     for n in graph.nodes:
         n.pos = pos.get(n.id, {"depth": 0, "x": 0})  # type: ignore[attr-defined]
