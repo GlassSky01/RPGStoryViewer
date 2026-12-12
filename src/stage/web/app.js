@@ -1336,6 +1336,31 @@
     state.sel = null;
   };
 
+  var grip = $('#panel-grip');
+  var panel = $('#panel');
+  var dragOffset = 0;
+  function resizePanel(width) {
+    panel.style.setProperty('--panel-width', Math.min(innerWidth * 0.8, Math.max(320, width)) + 'px');
+  }
+  grip.onpointerdown = function (e) {
+    if (e.button !== 0 || !e.isPrimary) return;
+    e.preventDefault();
+    dragOffset = e.clientX - panel.getBoundingClientRect().left;
+    grip.setPointerCapture(e.pointerId);
+    document.body.classList.add('resizing');
+  };
+  grip.onpointermove = function (e) {
+    if (grip.hasPointerCapture(e.pointerId)) resizePanel(innerWidth - e.clientX + dragOffset);
+  };
+  grip.onlostpointercapture = function () {
+    document.body.classList.remove('resizing');
+  };
+  grip.onkeydown = function (e) {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    resizePanel(panel.offsetWidth + (e.key === 'ArrowLeft' ? 16 : -16));
+  };
+
   // 引擎按原始分辨率绘制，外层只缩放整个 iframe。
   function sizePreview(frame, game) {
     var box = frame.parentElement;

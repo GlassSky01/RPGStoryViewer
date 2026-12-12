@@ -56,6 +56,7 @@
   #bar .tag.bad{border-color:#5b432f;color:var(--warn)}
 
   main{flex:1;display:flex;min-height:0}
+  .graph-column{display:flex;flex-direction:column;flex:1;min-width:0}
   #graphwrap{flex:1;position:relative;min-width:0;overflow:hidden;cursor:grab;user-select:none}
   #graphwrap.drag{cursor:grabbing}
   #graphwrap.selecting,#graphwrap.selecting .node{cursor:crosshair}
@@ -85,8 +86,13 @@
   .gsel{width:100%;height:20px;font-size:11px;background:#1d222c;color:#c8d2e4;
         border:1px solid #2f3a4f;border-radius:5px;outline:none;padding:0 4px;cursor:pointer}
 
-  #panel{width:470px;flex:none;border-left:1px solid var(--line);background:var(--panel);
+  #panel{position:relative;width:clamp(min(320px,80vw),var(--panel-width,470px),80vw);flex:none;border-left:1px solid var(--line);background:var(--panel);
          display:flex;flex-direction:column;min-height:0}
+  #panel-grip{position:absolute;inset:0 auto 0 -5px;width:10px;cursor:ew-resize;touch-action:none;z-index:2}
+  #panel-grip::after{content:"";position:absolute;inset:0 4px}
+  #panel-grip:hover::after,#panel-grip:focus-visible::after,#panel-grip:active::after{background:#649eff}
+  body.resizing{user-select:none;cursor:ew-resize}
+  body.resizing iframe{pointer-events:none}
   #panel.hide{display:none}
 
   /* ---------- 后台生成：自己的引擎，画面收在屏幕外 ---------- */
@@ -209,21 +215,24 @@
   </div>
 </header>
 
-<div id="bar">
-  <span class="path" id="barpath"></span>
-  <span class="tag" id="bartag"></span>
-</div>
-
 <main>
-  <div id="graphwrap"><canvas id="graph-edges" aria-hidden="true" hidden></canvas><svg id="graph"><g id="root"></g></svg><div id="graph-selection" aria-hidden="true" hidden></div></div>
-  <aside id="panel" class="hide">
-    <div class="phead">
-      <div class="t" id="ptitle">没有选中节点</div>
-      <div class="s" id="psub">点击左侧任意节点开始</div>
+  <div class="graph-column">
+    <div id="bar">
+      <span class="path" id="barpath"></span>
+      <span class="tag" id="bartag"></span>
     </div>
+
+      <div id="graphwrap"><canvas id="graph-edges" aria-hidden="true" hidden></canvas><svg id="graph"><g id="root"></g></svg><div id="graph-selection" aria-hidden="true" hidden></div></div>
+  </div>
+  <aside id="panel" class="hide">
+    <div id="panel-grip" role="separator" aria-orientation="vertical" tabindex="0" aria-label="调整预览宽度" title="拖动调整预览宽度"></div>
     <div class="playerbox">
       <iframe id="player" src="about:blank"></iframe>
       <div class="loading" id="pl">引擎启动中…</div>
+    </div>
+    <div class="phead">
+      <div class="t" id="ptitle">没有选中节点</div>
+      <div class="s" id="psub">点击左侧任意节点开始</div>
     </div>
     <div class="controls">
       <button id="prev">← 上一句</button>
@@ -255,6 +264,6 @@
 <div id="bgveil"></div>
 <div id="bgcap"></div>
 
-<script src="/app.js?v=38"></script>
+<script src="/app.js?v=39"></script>
 </body>
 </html>
