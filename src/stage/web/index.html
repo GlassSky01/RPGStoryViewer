@@ -92,7 +92,8 @@
   #panel-grip::after{content:"";position:absolute;inset:0 4px}
   #panel-grip:hover::after,#panel-grip:focus-visible::after,#panel-grip:active::after{background:#649eff}
   body.resizing{user-select:none;cursor:ew-resize}
-  body.resizing iframe{pointer-events:none}
+  /* 拖动期间让父页面接收在预览区域释放的鼠标事件。 */
+  body.resizing iframe,body.graph-dragging iframe{pointer-events:none}
   #panel.hide{display:none}
 
   /* ---------- 后台生成：自己的引擎，画面收在屏幕外 ---------- */
@@ -264,6 +265,6 @@
 <div id="bgveil"></div>
 <div id="bgcap"></div>
 
-<script src="/app.js?v=39"></script>
+<script src="/app.js?v=40"></script>
 </body>
 </html>

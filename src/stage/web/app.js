@@ -683,6 +683,7 @@
     });
     var moved = false;
     function onMove(e2) {
+      if (!(e2.buttons & 1)) return onEnd(e2);
       var dx = e2.clientX - startX, dy = e2.clientY - startY;
       if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) < DRAG_THRESHOLD) return;
       moved = true;
@@ -706,12 +707,14 @@
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onEnd);
       window.removeEventListener('blur', onEnd);
+      document.body.classList.remove('graph-dragging');
       if (moved) {
         g.dataset.dragged = '1';
         saveMoved();
         setTimeout(function () { g.dataset.dragged = ''; }, 0);
       }
     }
+    document.body.classList.add('graph-dragging');
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onEnd);
     window.addEventListener('blur', onEnd);
@@ -934,6 +937,7 @@
     var wrap = graphwrap;
     wrap.addEventListener('mousedown', function (e) {
       if (e.button !== 0) return;
+      document.body.classList.add('graph-dragging');
       if (e.ctrlKey) {
         e.preventDefault();
         var card = e.target.closest('.node');
@@ -979,6 +983,7 @@
 
     window.addEventListener('mousemove', function (e) {
       if (!drag) return;
+      if (!(e.buttons & 1)) return endDrag();
       if (drag.selection) {
         updateBox(e);
         return;
@@ -991,6 +996,7 @@
     });
     function endDrag() {
       drag = null;
+      document.body.classList.remove('graph-dragging');
       wrap.classList.remove('drag', 'selecting');
       selectionBox.hidden = true;
     }
