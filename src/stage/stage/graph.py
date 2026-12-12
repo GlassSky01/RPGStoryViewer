@@ -782,7 +782,7 @@ def _ranks(graph: Graph) -> dict[str, int]:
 
 
 def display_layout(graph: dict) -> dict:
-    """先判定同一开关的主来源，再用保留的连线计算自动布局层级。"""
+    """为默认布局及两种连线优先布局计算层级。"""
     nodes = graph.get("nodes", [])
     visible = {
         n["id"]: n for n in nodes
@@ -792,7 +792,8 @@ def display_layout(graph: dict) -> dict:
     adj: dict[str, list[str]] = {nid: [] for nid in visible}
     links: list[tuple[int, str, str]] = []
     switches: dict[tuple[str, str], dict[str, list[int]]] = {}
-    for index, edge in enumerate(graph.get("edges", [])):
+    edges = graph.get("edges", [])
+    for index, edge in enumerate(edges):
         kind = edge.get("kind")
         if kind in ("entry", "order") or (edge.get("weak") and kind not in ("page", "switch")):
             continue
@@ -824,13 +825,37 @@ def display_layout(graph: dict) -> dict:
             for index in indexes:
                 roles[index] = "main" if nid == primary else "other"
 
-    if not roles:
-        return {"displayDepth": reference_depth, "orEdgeRoles": roles}
+    retained = [(i, a, b) for i, a, b in links if roles.get(i) != "other"]
     layout_adj: dict[str, list[str]] = {nid: [] for nid in visible}
-    for index, a, b in links:
-        if roles.get(index) != "other":
-            layout_adj[a].append(b)
-    return {"displayDepth": _directed_depths(layout_adj), "orEdgeRoles": roles}
+    for _, a, b in retained:
+        layout_adj[a].append(b)
+    depth = _directed_depths(layout_adj) if roles else reference_depth
+
+    def prefer(preferred: str, fallback: str) -> dict:
+        incoming, outgoing = set(), set()
+        for index, a, b in retained:
+            edge = edges[index]
+            if edge.get("kind") == preferred and not edge.get("weak"):
+                outgoing.add(a)
+                incoming.add(b)
+        omitted = {
+            index for index, a, b in links
+            if edges[index].get("kind") == fallback and a in outgoing and b in incoming
+        }
+        if not omitted:
+            return {"displayDepth": depth, "omittedEdges": []}
+        preferred_adj: dict[str, list[str]] = {nid: [] for nid in visible}
+        for index, a, b in retained:
+            if index not in omitted:
+                preferred_adj[a].append(b)
+        return {"displayDepth": _directed_depths(preferred_adj), "omittedEdges": sorted(omitted)}
+
+    return {
+        "displayDepth": depth,
+        "orEdgeRoles": roles,
+        "simplifiedLayout": prefer("switch", "page"),
+        "pageFirstLayout": prefer("page", "switch"),
+    }
 
 
 def _node_key(n: Node) -> tuple:

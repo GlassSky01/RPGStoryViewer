@@ -7,7 +7,12 @@
   var NH = 52;
   var ENTRY_MARKER_OFFSET = 10;
   var ENTRY_MARKER_RADIUS = 5;
-  var LAYOUT_VERSION = 3;
+  var LAYOUT_MODE_KEY = 'stage.layout-mode';
+  var LAYOUTS = {
+    default: { version: 3 },
+    simplified: { version: 4, field: 'simplifiedLayout' },
+    'page-first': { version: 5, field: 'pageFirstLayout' },
+  };
   var COMPONENT_GAP = 1.25;
   var COLUMN_ADJUSTMENT_PASSES = 4;
   var LONG_LINK_COLUMNS = 3;
@@ -32,6 +37,8 @@
     edges: [],
     sel: null,
     selectedCards: new Set(),
+    pendingCards: new Set(),
+    layoutMode: readLayoutMode(),
     filter: 'all',
     query: '',
     view: { x: 0, y: 0, k: 1 },
@@ -67,6 +74,7 @@
       .then(function (g) {
         state.graph = g;
         state.selectedCards.clear();
+        state.pendingCards.clear();
         state.nodes = (g.nodes || []).filter(function (n) {
           return n.kind !== 'start' && !(n.source || {}).virtual;
         });
@@ -86,26 +94,54 @@
             state.groups[n.id] = { ids: n.group.slice(), sel: n.group[0] };
           }
         });
-        state.cardEdges = [];
-        var orRoles = g.orEdgeRoles || {};
-        state.edges.forEach(function (e, index) {
-          if (e.kind === 'entry') return;
-          var from = state.byId[state.repOf[e.from] || e.from];
-          var to = state.byId[state.repOf[e.to] || e.to];
-          if (!from || !to || from.hidden || to.hidden || from.id === to.id) return;
-          var orRole = orRoles[index];
-          state.cardEdges.push({ edge: e, from: from, to: to, orRole: orRole,
-            styleKind: orRole === 'other' ? 'switchOr' : e.kind });
+        var selector = $('#layout-mode');
+        Array.from(selector.options).forEach(function (option) {
+          var field = LAYOUTS[option.value].field;
+          option.disabled = !!field && !g[field];
         });
-        state.cardPositions = layoutCards();
-        buildEdgeSettings();
-        $('#resetpos').disabled = !state.vis.length;
-        try { state.moved = JSON.parse(localStorage.getItem(posKey()) || '{}') || {}; }
-        catch (e) { state.moved = {}; }
-        render();
-        restoreView();
-        saveMoved();
+        if (LAYOUTS[state.layoutMode].field && !g[LAYOUTS[state.layoutMode].field]) {
+          state.layoutMode = g.simplifiedLayout ? 'simplified' : 'default';
+        }
+        selector.value = state.layoutMode;
+        selector.disabled = !state.vis.length || !Array.from(selector.options).some(function (option) {
+          return !option.disabled && option.value !== 'default';
+        });
+        rebuildLayout();
       });
+  }
+
+  function readLayoutMode() {
+    try {
+      var mode = localStorage.getItem(LAYOUT_MODE_KEY);
+      if (Object.hasOwn(LAYOUTS, mode)) return mode;
+    } catch (e) {}
+    return 'simplified';
+  }
+
+  function rebuildLayout() {
+    var g = state.graph;
+    var layout = g[LAYOUTS[state.layoutMode].field];
+    var omitted = new Set(layout ? (layout.omittedEdges || layout.omittedPageEdges) : []);
+    var orRoles = g.orEdgeRoles || {};
+    state.displayDepth = layout ? layout.displayDepth : g.displayDepth;
+    state.cardEdges = [];
+    state.edges.forEach(function (e, index) {
+      if (e.kind === 'entry' || omitted.has(index)) return;
+      var from = state.byId[state.repOf[e.from] || e.from];
+      var to = state.byId[state.repOf[e.to] || e.to];
+      if (!from || !to || from.hidden || to.hidden || from.id === to.id) return;
+      var orRole = orRoles[index];
+      state.cardEdges.push({ edge: e, from: from, to: to, orRole: orRole,
+        styleKind: orRole === 'other' ? 'switchOr' : e.kind });
+    });
+    state.cardPositions = layoutCards();
+    buildEdgeSettings();
+    $('#resetpos').disabled = !state.vis.length;
+    try { state.moved = JSON.parse(localStorage.getItem(posKey()) || '{}') || {}; }
+    catch (e) { state.moved = {}; }
+    render();
+    applyFilter();
+    restoreView();
   }
 
   // ------------------------------------------------------------ 坐标
@@ -116,7 +152,7 @@
   }
 
   function cardDepth(n) {
-    return state.graph.displayDepth[n.id];
+    return state.displayDepth[n.id];
   }
 
   function layoutCards() {
@@ -486,6 +522,7 @@
       g.setAttribute('class', 'node ' + (n.kind === 'scene' ? 'scene' : 'talk'));
       g.classList.toggle('entry-node', isEntry);
       g.classList.toggle('sel', state.selectedCards.has(n.id));
+      g.classList.toggle('pending', state.pendingCards.has(n.id));
       positionCard(g, n);
       g.dataset.id = n.id;
 
@@ -625,7 +662,8 @@
   }
 
   // 拖动节点：位置存在 localStorage，按 gameId 分开
-  function posKey() { return 'stage.pos.' + LAYOUT_VERSION + '.' + (state.gameId || 'x'); }
+  function layoutVersion() { return LAYOUTS[state.layoutMode].version; }
+  function posKey() { return 'stage.pos.' + layoutVersion() + '.' + (state.gameId || 'x'); }
 
   function saveMoved() {
     try {
@@ -787,26 +825,35 @@
     }, 160);
   }
 
-  function applyView(moving) {
+  function applyView(moving, persist) {
     minViewScale = Math.min(minViewScale, state.view.k);
     if (moving) markGraphMotion();
     scheduleGraphFrame();
-    saveView();
+    if (persist !== false) saveView();
   }
 
   var _viewTimer = null;
 
-  function viewKey() { return 'stage.view.' + (state.gameId || 'x'); }
+  function viewKey() {
+    return 'stage.view.' + (state.gameId || 'x') +
+      (state.layoutMode === 'default' ? '' : '.' + state.layoutMode);
+  }
+
+  function viewEndpoint() {
+    return '/api/view' + (state.layoutMode === 'default' ? '' : '?layout=' + state.layoutMode);
+  }
 
   function saveView() {
     clearTimeout(_viewTimer);
+    var key = viewKey(), endpoint = viewEndpoint();
+    var view = Object.assign({}, state.view, { layout: layoutVersion() });
     _viewTimer = setTimeout(function () {
-      var view = Object.assign({ layout: LAYOUT_VERSION }, state.view);
-      try { localStorage.setItem(viewKey(), JSON.stringify(view)); } catch (e) {}
+      if (viewKey() !== key) return;
+      try { localStorage.setItem(key, JSON.stringify(view)); } catch (e) {}
       // 服务端也存一份：Electron 每次启动端口都不同，localStorage 是按 origin 分的，
       // 只靠本地存储，重启后位置就丢了。
       try {
-        fetch('/api/view', {
+        fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ view: view }),
@@ -818,7 +865,7 @@
   function loadView() {
     try {
       var v = JSON.parse(localStorage.getItem(viewKey()) || 'null');
-      if (v && v.layout === LAYOUT_VERSION && validView(v)) return v;
+      if (v && v.layout === layoutVersion() && validView(v)) return v;
     } catch (e) {}
     return null;
   }
@@ -829,19 +876,27 @@
 
   // 有存档就恢复上次的缩放/位置，没有才适应窗口
   function restoreView() {
+    clearTimeout(_viewTimer);
+    if (!state.vis.length) {
+      fit();
+      return;
+    }
+    var key = viewKey();
     var v = loadView();
-    if (v && state.vis && state.vis.length) {
+    if (v) {
       state.view = v;
       applyView();
-    } else {
-      fit();
+      return;
     }
-    // 本地没有（换了端口/换了机器）就问服务端
-    fetch('/api/view')
+    fit(false);
+    var fitted = Object.assign({}, state.view);
+    fetch(viewEndpoint())
       .then(function (r) { return r.json(); })
       .then(function (j) {
         var sv = j && j.view;
-        if (sv && sv.layout === LAYOUT_VERSION && validView(sv) && state.vis.length) {
+        var v = state.view;
+        if (viewKey() === key && v.x === fitted.x && v.y === fitted.y && v.k === fitted.k &&
+            sv && sv.layout === layoutVersion() && validView(sv) && state.vis.length) {
           state.view = sv;
           applyView();
         }
@@ -849,7 +904,7 @@
       .catch(function () {});
   }
 
-  function fit() {
+  function fit(persist) {
     if (!state.vis.length) {
       root.setAttribute('transform', 'translate(0,0) scale(1)');
       edgeCanvas.hidden = true;
@@ -863,7 +918,7 @@
     state.view.k = k;
     state.view.x = w / 2 - ((minX + maxX) / 2) * k;
     state.view.y = h / 2 - ((minY + maxY) / 2) * k;
-    applyView();
+    applyView(false, persist);
   }
 
   function centerOn(n) {
@@ -1216,6 +1271,16 @@
   }
 
   $('#fit').onclick = function () { fit(); saveView(); };
+  $('#layout-mode').onchange = function (e) {
+    var mode = e.target.value;
+    if (mode === state.layoutMode) return;
+    try {
+      localStorage.setItem(viewKey(), JSON.stringify(Object.assign({}, state.view, { layout: layoutVersion() })));
+      localStorage.setItem(LAYOUT_MODE_KEY, mode);
+    } catch (e) {}
+    state.layoutMode = mode;
+    rebuildLayout();
+  };
   $('#resetpos').onclick = function () {
     state.moved = {};
     saveMoved();
@@ -1521,14 +1586,17 @@
   }
 
   function markNode(id, pending) {
+    if (pending) state.pendingCards.add(id);
+    else state.pendingCards.delete(id);
     var g = document.querySelector('.node[data-id="' + cssEsc(id) + '"]');
     if (g) g.classList.toggle('pending', pending);
   }
 
   function markAllPending(ids) {
-    var set = {};
-    ids.forEach(function (i) { set[i] = 1; });
-    state.nodes.forEach(function (n) { markNode(n.id, !!set[n.id]); });
+    state.pendingCards = new Set(ids);
+    graphCards.forEach(function (card) {
+      card.classList.toggle('pending', state.pendingCards.has(card.dataset.id));
+    });
   }
 
   async function genRefresh() {

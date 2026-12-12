@@ -32,6 +32,9 @@
   button:hover{border-color:var(--accent)}
   button.on{background:#1d3d66;border-color:var(--accent)}
   button:disabled{opacity:.45;cursor:default}
+  #layout-mode{background:var(--panel2);border:1px solid var(--line);color:var(--fg);
+               border-radius:7px;padding:5px 7px;font:inherit}
+  #layout-mode:disabled{opacity:.45}
   button.danger{border-color:#a04b4b;color:#f2a0a0;background:#241618}
   .edge-tools{position:relative;display:inline-block}
   #edge-settings{position:absolute;top:calc(100% + 8px);right:0;width:min(340px,calc(100vw - 28px));
@@ -196,6 +199,11 @@
         </div>
       </section>
     </div>
+    <select id="layout-mode" aria-label="布局" disabled>
+      <option value="simplified">绿线优先</option>
+      <option value="page-first">紫线优先</option>
+      <option value="default">默认布局</option>
+    </select>
     <button id="fit">适应窗口</button>
     <button id="resetpos" title="清除手动拖动的位置，恢复自动布局并适应窗口" disabled>重置布局</button>
     <button id="closegraph" title="关掉当前剧情图，回到首页">关闭剧情图</button>
@@ -250,6 +258,6 @@
 <div id="bgveil"></div>
 <div id="bgcap"></div>
 
-<script src="/app.js?v=34"></script>
+<script src="/app.js?v=36"></script>
 </body>
 </html>

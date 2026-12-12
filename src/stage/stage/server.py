@@ -20,7 +20,7 @@ import traceback
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 APP_NAME = "RPG剧情图"
 APP_VERSION = "1.0.0"
@@ -618,17 +618,18 @@ class State:
 
 # ---------------------------------------------------------------- 最近打开
 
-def view_path() -> Path:
-    """视图（缩放/平移）存在游戏的 www\\.stage\\view.json，跨进程/端口都能读。"""
+def view_path(layout: str = "default") -> Path:
+    """在游戏的 .stage 目录中分别保存各套布局的缩放与平移。"""
     g = State.game or {}
     www = g.get("www")
     if not www:
         return Path()
-    return Path(www) / ".stage" / "view.json"
+    name = {"simplified": "view-simplified.json", "page-first": "view-page-first.json"}.get(layout, "view.json")
+    return Path(www) / ".stage" / name
 
 
-def read_view() -> dict | None:
-    p = view_path()
+def read_view(layout: str = "default") -> dict | None:
+    p = view_path(layout)
     if not str(p) or not p.is_file():
         return None
     try:
@@ -637,8 +638,8 @@ def read_view() -> dict | None:
         return None
 
 
-def save_view(view) -> bool:
-    p = view_path()
+def save_view(view, layout: str = "default") -> bool:
+    p = view_path(layout)
     if not str(p) or not isinstance(view, dict):
         return False
     try:
@@ -923,7 +924,8 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/state":
                 return self._json(State.snapshot())
             if path == "/api/view":
-                return self._json({"view": read_view()})
+                layout = parse_qs(urlparse(self.path).query).get("layout", ["default"])[0]
+                return self._json({"view": read_view(layout)})
             if path == "/api/recent":
                 return self._json({"items": recent_prune()})
             if path.startswith("/api/node/"):
@@ -1071,7 +1073,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json({"ok": True, "items": recent_prune()})
             if path == "/api/view":
                 body = self._body_json()
-                return self._json({"ok": save_view(body.get("view"))})
+                layout = parse_qs(urlparse(self.path).query).get("layout", ["default"])[0]
+                return self._json({"ok": save_view(body.get("view"), layout)})
             if path == "/api/close":
                 with State.lock:
                     State.game = None
