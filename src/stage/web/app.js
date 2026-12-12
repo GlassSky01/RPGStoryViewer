@@ -8,10 +8,11 @@
   var ENTRY_MARKER_OFFSET = 10;
   var ENTRY_MARKER_RADIUS = 5;
   var LAYOUT_MODE_KEY = 'stage.layout-mode';
+  // storageId 沿用旧存档编号，布局更新时保留手动位置。
   var LAYOUTS = {
-    default: { version: 3 },
-    simplified: { version: 4, field: 'simplifiedLayout' },
-    'page-first': { version: 5, field: 'pageFirstLayout' },
+    default: { storageId: 3 },
+    simplified: { storageId: 4, field: 'simplifiedLayout' },
+    'page-first': { storageId: 5, field: 'pageFirstLayout' },
   };
   var COMPONENT_GAP = 1.25;
   var COLUMN_ADJUSTMENT_PASSES = 4;
@@ -135,6 +136,7 @@
         styleKind: orRole === 'other' ? 'switchOr' : e.kind });
     });
     state.cardPositions = layoutCards();
+    state.layoutVersion = computeLayoutVersion();
     buildEdgeSettings();
     $('#resetpos').disabled = !state.vis.length;
     try { state.moved = JSON.parse(localStorage.getItem(posKey()) || '{}') || {}; }
@@ -667,8 +669,21 @@
   }
 
   // 拖动节点：位置存在 localStorage，按 gameId 分开
-  function layoutVersion() { return LAYOUTS[state.layoutMode].version; }
-  function posKey() { return 'stage.pos.' + layoutVersion() + '.' + (state.gameId || 'x'); }
+  // 按自动布局生成版本号。只在重排时计算，不计入手动偏移和视角。
+  function computeLayoutVersion() {
+    var hash = 2166136261;
+    state.vis.map(function (n) { return n.id; }).sort().forEach(function (id) {
+      var pos = state.cardPositions.get(id);
+      var row = JSON.stringify([id, pos.x * XGAP, pos.depth * YGAP, NW, nh(state.byId[id])]);
+      for (var i = 0; i < row.length; i++) {
+        hash = Math.imul(hash ^ row.charCodeAt(i), 16777619);
+      }
+    });
+    return hash >>> 0;
+  }
+
+  function layoutStorageId() { return LAYOUTS[state.layoutMode].storageId; }
+  function posKey() { return 'stage.pos.' + layoutStorageId() + '.' + (state.gameId || 'x'); }
 
   function saveMoved() {
     try {
@@ -851,10 +866,15 @@
     return '/api/view' + (state.layoutMode === 'default' ? '' : '?layout=' + state.layoutMode);
   }
 
+  function currentView() {
+    return { x: state.view.x, y: state.view.y, k: state.view.k,
+      layout: layoutStorageId(), layoutVersion: state.layoutVersion };
+  }
+
   function saveView() {
     clearTimeout(_viewTimer);
     var key = viewKey(), endpoint = viewEndpoint();
-    var view = Object.assign({}, state.view, { layout: layoutVersion() });
+    var view = currentView();
     _viewTimer = setTimeout(function () {
       if (viewKey() !== key) return;
       try { localStorage.setItem(key, JSON.stringify(view)); } catch (e) {}
@@ -873,23 +893,24 @@
   function loadView() {
     try {
       var v = JSON.parse(localStorage.getItem(viewKey()) || 'null');
-      if (v && v.layout === layoutVersion() && validView(v)) return v;
+      if (validView(v)) return v;
     } catch (e) {}
     return null;
   }
 
   function validView(v) {
-    return v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.k) && v.k > 0;
+    return v && v.layout === layoutStorageId() && v.layoutVersion === state.layoutVersion &&
+      Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.k) && v.k > 0;
   }
 
-  // 有存档就恢复上次的缩放/位置，没有才适应窗口
+  // 只恢复当前布局版本的视角，旧版或缺失版本时保持适应窗口。
   function restoreView() {
     clearTimeout(_viewTimer);
     if (!state.vis.length) {
       fit();
       return;
     }
-    var key = viewKey();
+    var key = viewKey(), version = state.layoutVersion;
     var v = loadView();
     if (v) {
       state.view = v;
@@ -903,10 +924,13 @@
       .then(function (j) {
         var sv = j && j.view;
         var v = state.view;
-        if (viewKey() === key && v.x === fitted.x && v.y === fitted.y && v.k === fitted.k &&
-            sv && sv.layout === layoutVersion() && validView(sv) && state.vis.length) {
+        if (viewKey() !== key || state.layoutVersion !== version || !state.vis.length ||
+            v.x !== fitted.x || v.y !== fitted.y || v.k !== fitted.k) return;
+        if (validView(sv)) {
           state.view = sv;
           applyView();
+        } else if (state.gameId) {
+          saveView();
         }
       })
       .catch(function () {});
@@ -1519,7 +1543,7 @@
     var mode = e.target.value;
     if (mode === state.layoutMode) return;
     try {
-      localStorage.setItem(viewKey(), JSON.stringify(Object.assign({}, state.view, { layout: layoutVersion() })));
+      localStorage.setItem(viewKey(), JSON.stringify(currentView()));
       localStorage.setItem(LAYOUT_MODE_KEY, mode);
     } catch (e) {}
     state.layoutMode = mode;
