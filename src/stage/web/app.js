@@ -1056,7 +1056,7 @@
     setSelectedCards(new Set([repId]));
 
     $('#panel').classList.remove('hide');
-    fitPlayer();
+    fitPreview($(".playerbox"));
     $('#ptitle').textContent = n.title;
     var s = n.source || {};
     var group = state.groups[repId];
@@ -1120,6 +1120,7 @@
       state.booted = false;
       pending = null;
       f.dataset.gid = state.gameId;
+      sizePreview(f, state.graph && state.graph.game);
       f.src = '/game/__stage.html?g=' + encodeURIComponent(state.gameId);
       $('#pl').style.display = 'flex';
       $('#pl').textContent = '引擎启动中…';
@@ -1180,6 +1181,10 @@
   window.addEventListener('message', function (e) {
     var d = e.data;
     if (!d || d.type !== 'stage') return;
+    if (d.kind === 'booted') {
+      var frame = [$('#player'), $('#gplayer')].find(function (f) { return f.contentWindow === e.source; });
+      if (frame) sizePreview(frame, e.source.Graphics);
+    }
     // 后台生成引擎也在 postMessage；只认预览引擎的，否则它会替预览引擎
     // 报 booted/ready，把节点显示搅乱
     var pf = document.getElementById('player');
@@ -1331,15 +1336,30 @@
     state.sel = null;
   };
 
-  // 预览画面按面板宽度等比缩放（.playerinner 固定 816x624）
-  function fitPlayer() {
-    var box = document.querySelector('.playerbox');
-    var inner = document.querySelector('.playerinner');
-    if (!box || !inner) return;
-    var w = box.clientWidth || 0;
-    if (!w) return;
-    inner.style.transform = 'scale(' + (w / 816) + ')';
+  // 引擎按原始分辨率绘制，外层只缩放整个 iframe。
+  function sizePreview(frame, game) {
+    var box = frame.parentElement;
+    var width = Number(game && game.width) || 816;
+    var height = Number(game && game.height) || 624;
+    box.style.setProperty('--game-w', width + 'px');
+    box.style.setProperty('--game-h', height + 'px');
+    box.style.setProperty('--ratio', width / height);
+    fitPreview(box);
   }
+
+  function fitPreview(box) {
+    var frame = box.querySelector('iframe');
+    var rect = box.getBoundingClientRect();
+    if (!rect.width || !rect.height || !frame.offsetWidth || !frame.offsetHeight) return;
+    var scale = Math.min(rect.width / frame.offsetWidth, rect.height / frame.offsetHeight);
+    frame.style.setProperty('--fit', scale);
+  }
+
+  var previewObserver = new ResizeObserver(function (entries) {
+    entries.forEach(function (entry) { fitPreview(entry.target); });
+  });
+  previewObserver.observe($('.playerbox'));
+  previewObserver.observe($('#gslot'));
 
   // 关闭剧情图：让服务端忘掉当前游戏，再回到首页
   $('#closegraph').onclick = function () {
@@ -1435,7 +1455,6 @@
         }
       }
       setBusy(false);
-      setTimeout(fitPlayer, 60);
       genRefresh();
     } catch (e) {
       setBusy(false);
@@ -1646,6 +1665,7 @@
     if (!f) return;
     if (f.dataset.gid !== (state.gameId || '')) {
       f.dataset.gid = state.gameId || '';
+      sizePreview(f, state.graph && state.graph.game);
       f.src = '/game/__stage.html';
     }
   }
@@ -1830,14 +1850,6 @@
     if (w && w.stageRender) w.stageRender(on);
   }
 
-  function fitGen() {
-    var slot = document.getElementById('gslot');
-    var f = document.getElementById('gplayer');
-    if (!slot || !f) return;
-    var k = slot.clientWidth / 816;
-    f.style.transform = k && k !== 1 ? 'scale(' + k + ')' : '';
-  }
-
   function drainEngine() {
     var w = genWin();
     if (!w || !w.stageErrors) return;
@@ -1890,11 +1902,9 @@
       bgRender(bg.open);
     }
     bgCap();
-    fitGen();
+    fitPreview($('#gslot'));
   }
 
-  window.addEventListener('resize', fitGen);
-  window.addEventListener('resize', fitPlayer);
 
   $('#bgbtn').onclick = function () { bgView(); };
   $('#bgveil').onclick = function () { bgView(false); };

@@ -90,25 +90,24 @@
   #panel.hide{display:none}
 
   /* ---------- 后台生成：自己的引擎，画面收在屏幕外 ---------- */
-  #gslot{position:fixed;left:-20000px;top:0;width:816px;height:624px;overflow:hidden;z-index:80;
+  #gslot{position:fixed;left:-20000px;top:0;width:var(--game-w,816px);height:var(--game-h,624px);overflow:hidden;z-index:80;
          background:#000;pointer-events:none}
   #gslot.viewing{left:50%;top:50%;transform:translate(-50%,-50%);
-                width:min(92vw,1100px,calc(86vh * 816 / 624));height:auto;aspect-ratio:816/624;
-                border:1px solid #2f3a4f;border-radius:10px;
+                width:min(92vw,1100px,calc(86vh * var(--ratio,1.307692)));height:auto;aspect-ratio:var(--ratio,816/624);
+                outline:1px solid #2f3a4f;
                 box-shadow:0 24px 70px rgba(0,0,0,.78)}
-  #gplayer{width:816px;height:624px;border:0;display:block;transform-origin:top left}
+  #player,#gplayer{position:absolute;left:50%;top:50%;width:var(--game-w,816px);height:var(--game-h,624px);
+                   border:0;display:block;transform:translate(-50%,-50%) scale(var(--fit,1))}
   #bgveil{position:fixed;inset:0;background:rgba(8,10,14,.82);z-index:75;display:none}
   #bgveil.show{display:block}
   #bgcap{position:fixed;left:50%;transform:translateX(-50%);top:14px;z-index:82;display:none;
          font-size:12px;color:#9fb0cc;background:rgba(24,30,42,.92);border:1px solid #2f3a4f;
          border-radius:999px;padding:4px 14px;pointer-events:none}
   #bgcap.show{display:block}
-  .playerbox{background:#000;flex:none;position:relative;aspect-ratio:816/624;overflow:hidden}
+  .playerbox{background:#000;flex:0 1 auto;min-height:0;width:100%;position:relative;aspect-ratio:var(--ratio,816/624);overflow:hidden}
   .phead{padding:10px 12px;border-bottom:1px solid var(--line);flex:none}
   .phead .t{font-size:13px;font-weight:600;margin-bottom:3px}
   .phead .s{font-size:11px;color:var(--dim)}
-  .playerinner{position:absolute;top:0;left:0;width:816px;height:624px;transform-origin:top left}
-  #player{width:816px;height:624px;border:0;display:block}
   /* 加载提示只做一个小胶囊挂右上角：整块黑屏太影响观感，
      切换时保留上一帧画面，直到新场景画出来 */
   .loading{position:absolute;top:8px;right:10px;left:auto;bottom:auto;
@@ -223,9 +222,7 @@
       <div class="s" id="psub">点击左侧任意节点开始</div>
     </div>
     <div class="playerbox">
-      <div class="playerinner" id="pinner">
-        <iframe id="player" src="about:blank"></iframe>
-      </div>
+      <iframe id="player" src="about:blank"></iframe>
       <div class="loading" id="pl">引擎启动中…</div>
     </div>
     <div class="controls">
@@ -258,6 +255,6 @@
 <div id="bgveil"></div>
 <div id="bgcap"></div>
 
-<script src="/app.js?v=37"></script>
+<script src="/app.js?v=38"></script>
 </body>
 </html>
