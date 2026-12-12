@@ -215,6 +215,13 @@ def _stage_page(www: Path | None = None) -> bytes:
 })();
 </script>"""
     body = body.replace('__DRIVER_VER__', _driver_ver())
+    if www:
+        folder = www / "img" / "characters"
+        names = [p.relative_to(folder).with_suffix("").as_posix()
+                 for p in folder.rglob("*")
+                 if p.suffix.lower() in {".png", ".png_", ".rpgmvp"} and p.is_file()]
+        manifest = json.dumps(names).replace("<", "\\u003c")
+        body = f"<script>window.stageCharacters={manifest};</script>\n" + body
     return PAGE.replace("<!--STYLES-->", styles).replace("<!--SCRIPTS-->", body).encode("utf-8")
 
 

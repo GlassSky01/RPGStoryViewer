@@ -1175,6 +1175,8 @@
     highlight(i);
   }
 
+  const missingCharacters = new Set();
+  let characterToastTimer;
   window.addEventListener('message', function (e) {
     var d = e.data;
     if (!d || d.type !== 'stage') return;
@@ -1182,6 +1184,15 @@
     // 报 booted/ready，把节点显示搅乱
     var pf = document.getElementById('player');
     if (pf && e.source && e.source !== pf.contentWindow) return;
+    if (d.kind === 'missingCharacter') {
+      missingCharacters.add(d.name + '.png');
+      clearTimeout(characterToastTimer);
+      characterToastTimer = setTimeout(function () {
+        toast('缺少行走图：' + Array.from(missingCharacters).join('、'));
+        missingCharacters.clear();
+      }, 150);
+      return;
+    }
     if (d.kind === 'booted') {
       state.booted = true;
       setPreviewPaused(previewPaused);

@@ -218,6 +218,21 @@
         document.fonts.load('28px "GameFont"');
       } catch (e) {}
     }
+    if (window.stageCharacters && window.ImageManager && ImageManager.loadCharacter) {
+      var characters = new Set(window.stageCharacters.map(function (s) { return s.toLowerCase(); }));
+      var warned = new Set();
+      var loadCharacter = ImageManager.loadCharacter;
+      ImageManager.loadCharacter = function (name) {
+        if (!name || characters.has(String(name).toLowerCase())) {
+          return loadCharacter.apply(this, arguments);
+        }
+        if (!warned.has(name)) {
+          warned.add(name);
+          window.parent.postMessage({ type: 'stage', kind: 'missingCharacter', name: name }, '*');
+        }
+        return loadCharacter.call(this, '');
+      };
+    }
     if (window.ImageManager && ImageManager.loadPicture) {
       var loadPicture = ImageManager.loadPicture;
       ImageManager.loadPicture = function (name) {
