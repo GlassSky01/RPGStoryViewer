@@ -433,21 +433,16 @@ class Interpreter:
         pic = self.pics.get(slot)
         if pic is None:
             return
-        if len(params) > 2 and int(params[2]) == 1:
-            pic.dynamic = True
-        else:
-            if len(params) > 3:
-                pic.x = float(params[3])
-            if len(params) > 4:
-                pic.y = float(params[4])
-        if len(params) > 5:
-            pic.scale_x = float(params[5])
-        if len(params) > 6:
-            pic.scale_y = float(params[6])
-        if len(params) > 7:
-            pic.opacity = int(params[7])
-        if len(params) > 8:
-            pic.blend = int(params[8])
+        # MV/MZ 的 232 保留了 231 的文件名占位，原点仍从索引 2 开始。
+        if len(params) < 10:
+            return
+        pic.origin = int(params[2])
+        pic.dynamic = int(params[3]) != 0
+        if not pic.dynamic:
+            pic.x, pic.y = float(params[4]), float(params[5])
+        pic.scale_x, pic.scale_y = float(params[6]), float(params[7])
+        pic.opacity = int(params[8])
+        pic.blend = int(params[9])
 
     def _retint_picture(self, code: int, params: list) -> None:
         if code != op.TINT_PICTURE:

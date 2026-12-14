@@ -1112,6 +1112,7 @@
     $('#psub').textContent = n.id + ' · ' +
       (s.map ? '地图 ' + s.map + (s.mapName ? ' ' + s.mapName : '') + ' · 事件 ' + s.event +
         ' (' + (s.evx | 0) + ',' + (s.evy | 0) + ') · 第 ' + ((s.page | 0) + 1) + ' 页' : '公共事件') +
+      (s.commonId && s.needsMap ? ' · 静态预览（仅对白和图片）' : '') +
       ' · ' + n.lines.length + ' 句' + (n.ce && n.ce.length ? ' · 调用 ' + n.ce.join('、') : '') +
       (group ? ' · 同一场景 ' + group.ids.length + ' 处' : '');
 
@@ -1148,7 +1149,10 @@
       item.index = index;
       item.refresh();
       // 仅更新尚未执行的判断，不重启解释器或跳转对白。
-      if (activeRules) assignRules(activeRules, item, enabled && item.rows[index].block);
+      if (activeRules) {
+        assignRules(activeRules, item, enabled && item.rows[index].block);
+        rulesChanged = true;
+      }
       saved[item.id] = { index: index, enabled: enabled };
       var body = JSON.stringify({ gameId: state.gameId, node: n.id, key: String(item.id),
         index: index, enabled: enabled });
@@ -1160,7 +1164,7 @@
     }
 
     // 进入指定分支时只临时覆盖到达它的路径，不改写已保存的单选项。
-    var activeRules;
+    var activeRules, rulesChanged = false;
     function preview(row, line) {
       if (!groups.size) return;
       var rules = {};
@@ -1174,8 +1178,13 @@
           if (row && row.block === block) break;
         }
       }
-      activeRules = rules;
-      return { rules: rules, line: row ? 0 : line, enterKey: row && Object.keys(row.block.tests)[0] };
+      // 同一路径点对白时保留解释器持有的规则对象和逐句检查点。
+      var reuse = !row && line != null && !rulesChanged && activeRules &&
+        Object.keys(activeRules).length === Object.keys(rules).length &&
+        Object.keys(rules).every(function (key) { return activeRules[key] === rules[key]; });
+      if (!reuse) activeRules = rules;
+      rulesChanged = false;
+      return { rules: activeRules, reuse: reuse, line: row ? 0 : line, enterKey: row && Object.keys(row.block.tests)[0] };
     }
 
     function enter(row) {
@@ -1308,8 +1317,16 @@
       d.innerHTML = html;
       d.onclick = function () {
         if (previewPaused) return;
-        if (blocks.some(function (b) { return b.tests; })) goTo(n.id, state.conditionPreview(null, i));
-        else jumpLine(i);
+        if (blocks.some(function (b) { return b.tests; })) {
+          var preview = state.conditionPreview(null, i);
+          var w = $('#player').contentWindow;
+          var current = w && w.stageState && w.stageState();
+          if (!current || current.node !== n.id || (current.mode !== 'state' && !preview.reuse)) {
+            goTo(n.id, preview);
+            return;
+          }
+        }
+        jumpLine(i);
       };
       parent.appendChild(d);
     });
@@ -1879,13 +1896,18 @@
   // ------------------------------------------------------------ 逐节点生成
   var gen = { on: false, queue: [], done: 0, total: 0, cur: null };
 
+  function engineCounts() {
+    return (gen.err ? ' · 引擎报错 ' + gen.err : '') +
+      (gen.warn ? ' · 警告 ' + gen.warn : '');
+  }
+
   function genBar() {
     var el = document.getElementById('genbar');
     if (!el) return;
     if (!gen.total) { el.textContent = ''; el.classList.remove('bad'); return; }
     var tail = gen.cur ? ' · ' + gen.cur : '';
     if (gen.failed) tail += ' · 跳过 ' + gen.failed;
-    if (gen.err) tail += ' · 引擎报错 ' + gen.err;
+    tail += engineCounts();
     el.classList.toggle('bad', !!gen.err);
     if (!gen.on && gen.done >= gen.total) { el.textContent = '状态已齐 ' + gen.total + '/' + gen.total + tail; }
     else el.textContent = (gen.on ? '生成中 ' : '已暂停 ') + gen.done + '/' + gen.total + tail;
@@ -1956,6 +1978,9 @@
 
   function genStart() {
     if (gen.on) return;
+    gen.failedIds = new Set();
+    gen.failed = gen.fix = 0;
+    gen.err = gen.warn = 0;
     ensureGenPlayer();
     var tries = 0;
     (function waitEngine() {
@@ -2035,6 +2060,7 @@
     }, 25000);
 
     function logFail(why, trace) {
+      gen.failedIds.add(id);
       try {
         fetch('/api/log', {
           method: 'POST',
@@ -2071,7 +2097,7 @@
           return;
         }
         // 父节点没生成：先把父节点插到队首，再重试自己
-        if (/^m\d/.test(err) && (gen.fix || 0) < 40) {
+        if (/^m\d/.test(err) && !gen.failedIds.has(err) && gen.fix < 40) {
           gen.fix = (gen.fix || 0) + 1;
           gen.queue.unshift(id);
           gen.queue.unshift(err);
@@ -2114,7 +2140,7 @@
     if (!bg.open) return;
     el.textContent =
       '后台生成 · ' + gen.done + '/' + gen.total + (gen.cur ? ' · ' + gen.cur : '') +
-      (gen.err ? ' · 引擎报错 ' + gen.err : '');
+      engineCounts();
   }
 
   function bgSound(on) {
@@ -2133,7 +2159,10 @@
     var items = null;
     try { items = w.stageErrors(); } catch (e) { return; }
     if (!items || !items.length) return;
-    gen.err = (gen.err || 0) + items.reduce(function (a, it) { return a + (it.n || 1); }, 0);
+    items.forEach(function (item) {
+      if (item.where === 'warn') gen.warn += item.n || 1;
+      else gen.err += item.n || 1;
+    });
     genBar();
     try {
       fetch('/api/englog', {

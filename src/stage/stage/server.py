@@ -44,7 +44,8 @@ BUNDLE_FORMAT = "rpgcg-stage-bundle"
 # bundle 19 = 条件预览的判断路径与必选标记
 # bundle 20 = 选项树按对应分支合并显示
 # bundle 21 = 分支树比较忽略开场主角定向
-BUNDLE_VERSION = 21
+# bundle 22 = 区分图片脚本和需要地图环境的独立公共事件
+BUNDLE_VERSION = 22
 # state 6 = in 改成「父节点出口的原样继承」（不再每次重新进图）+ 落点按节点算，
 #           旧 in 里玩家全站在地图入口，不能再信
 # state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了
@@ -53,7 +54,8 @@ BUNDLE_VERSION = 21
 # state 13 = 恢复同图传送朝向，重跑受影响的传送、串图和错误地图快照
 # state 14 = 重跑改为站在事件格上的踩点及其后续节点
 # state 15 = 分支共用选择前的出口，重新计算下游继承链
-STATE_VERSION = 15
+# state 16 = 重跑可能在循环或公共事件中途截断的出口及其下游
+STATE_VERSION = 16
 GAME_PICKER_LOCK = threading.Lock()
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -183,7 +185,7 @@ def _driver_ver() -> str:
         return '0'
 
 
-def _stage_page(www: Path | None = None) -> bytes:
+def _stage_page(www: Path | None = None, picture_aliases: dict | None = None) -> bytes:
     """拼预览页：脚本表/样式都从游戏自己的文件里取（见 game_scripts）。"""
     css: list[str] = []
     scripts: list[str] = []
@@ -231,6 +233,10 @@ def _stage_page(www: Path | None = None) -> bytes:
                  if p.suffix.lower() in {".png", ".png_", ".rpgmvp"} and p.is_file()]
         manifest = json.dumps(names).replace("<", "\\u003c")
         body = f"<script>window.stageCharacters={manifest};</script>\n" + body
+        # 旧版 clean_game 把同名图片 load 替换进了 ImageManager.loadPicture。
+        load = (picture_aliases or {}).get("load")
+        if load and re.fullmatch(r"p[0-9]{3,}", load):
+            body = f"<script>window.stageLoadAlias='{load}Picture';</script>\n" + body
     return PAGE.replace("<!--STYLES-->", styles).replace("<!--SCRIPTS-->", body).encode("utf-8")
 
 
@@ -396,7 +402,7 @@ def states_load(www: Path, graph: dict) -> dict:
                 if not sid or not isinstance(st, dict) or not st.get("in"):
                     continue
                 version = doc.get("v")
-                if version not in (None, 11, 12, 13, STATE_VERSION):
+                if version not in (None, 11, 12, 13, 15, STATE_VERSION):
                     continue
                 if doc.get("sig") and doc.get("sig") != sigs.get(sid):
                     continue
@@ -408,7 +414,7 @@ def states_load(www: Path, graph: dict) -> dict:
     parents = node_parents(graph)
     # 图更新后，原先只需入口的节点可能成为新节点的父级。
     for sid in _exit_nodes(graph, parents):
-        if sid in records and not records[sid][1].get("out"):
+        if sid in records and (records[sid][0] != STATE_VERSION or not records[sid][1].get("out")):
             records.pop(sid, None)
 
     out = {sid: state for sid, (version, state) in records.items() if version == STATE_VERSION}
@@ -432,6 +438,11 @@ def states_load(www: Path, graph: dict) -> dict:
         if sid in out or sid not in records or sid in rebuild_touch:
             continue
         version, state = records[sid]
+        if version == 15:
+            # 只复用不依赖任何旧出口的独立入口和新游戏基准。
+            if not parents.get(sid):
+                out[sid] = state
+            continue
         if (version in (None, 11) and sid in rebuild_v11) or (version != 13 and sid in rebuild_v13):
             continue
         parent = parents.get(sid)
@@ -544,7 +555,8 @@ def node_parents(graph: dict) -> dict:
     这样状态继承和画图用的是同一条父链。"""
     nodes = graph.get("nodes") or []
     depth = {n["id"]: (n.get("pos") or {}).get("depth", 0) for n in nodes}
-    virtual = {n["id"] for n in nodes if not _playable(n)}
+    # 独立公共事件没有地图，不进入生成队列，也就不能提供父级出口快照。
+    unavailable = {n["id"] for n in nodes if not _generatable(n)}
     tree: dict = {}
     other: dict = {}
     for e in graph.get("edges") or []:
@@ -554,7 +566,7 @@ def node_parents(graph: dict) -> dict:
         a, b = e.get("from"), e.get("to")
         if a not in depth or b not in depth:
             continue
-        if a in virtual or b in virtual:
+        if a in unavailable or b in unavailable:
             continue
         if depth[a] >= depth[b]:
             continue
@@ -567,7 +579,7 @@ def node_parents(graph: dict) -> dict:
     out.update(tree)
     for node in nodes:
         parent = (node.get("source") or {}).get("replayParent")
-        if parent not in depth or parent in virtual:
+        if parent not in depth or parent in unavailable:
             continue
         nid = node["id"]
         ancestor = parent
@@ -778,6 +790,28 @@ def pending_info() -> dict:
     }
 
 
+def clean_picture_aliases(root: Path) -> dict[str, str]:
+    """清理工具无法静态改写脚本拼接的图片名。只接受工具生成的目标名。"""
+    try:
+        doc = json.loads(root.with_name(root.name + "_clean_map.json").read_text("utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    pics = doc.get("pic") if isinstance(doc, dict) else None
+    if not isinstance(pics, dict):
+        return {}
+    aliases = {key: value for key, value in pics.items()
+               if isinstance(value, str) and re.fullmatch(r"p[0-9]{3,}", value)}
+    # 旧副本可能替换了拼接表达式中的一段，前后仍带文字和编号。
+    originals = aliases.copy()
+    for key, value in originals.items():
+        for start in range(len(key)):
+            for end in range(start + (4 if start else 1), len(key) + 1):
+                part = originals.get(key[start:end])
+                if part and (start or end < len(key)):
+                    aliases.setdefault(key[:start] + part + key[end:], value)
+    return aliases
+
+
 def open_game(raw: str) -> dict:
     hit = resolve_game(raw)
     if not hit:
@@ -800,9 +834,12 @@ def open_game(raw: str) -> dict:
             # 版本也必须一致：改过构图/分层后，旧缓存里的坐标就是错的
             if (
                 doc.get("format") == BUNDLE_FORMAT
-                and doc.get("version") == BUNDLE_VERSION
+                and doc.get("version") in (21, BUNDLE_VERSION)
                 and doc.get("gameId") == gid
             ):
+                if doc["version"] == 21:
+                    from .graph import refresh_common_previews
+                    refresh_common_previews(www, doc["graph"])
                 graph_payload = doc.get("graph") or {}
                 source = "stage"
                 title = doc.get("title") or title
@@ -829,6 +866,7 @@ def open_game(raw: str) -> dict:
         State.game = {
             "root": root,
             "www": www,
+            "pictureAliases": clean_picture_aliases(root),
             "id": gid,
             "title": title or root.name,
             "staged": bp.is_file(),
@@ -990,7 +1028,8 @@ class Handler(SimpleHTTPRequestHandler):
                 with State.lock:
                     g = State.game
                 return self._bytes(
-                    _stage_page(Path(g["www"]) if g else None), "text/html; charset=utf-8"
+                    _stage_page(Path(g["www"]), g.get("pictureAliases")) if g else _stage_page(),
+                    "text/html; charset=utf-8"
                 )
             if path.startswith("/game/"):
                 return self._game(path[len("/game/"):])
@@ -1176,7 +1215,7 @@ class Handler(SimpleHTTPRequestHandler):
             if n["id"] == node_id:
                 out = dict(n)
                 src = n.get("source") or {}
-                if State.game and src.get("commonId") and not src.get("needsMap"):
+                if State.game and src.get("commonId"):
                     picture_dir = State.game["www"] / "img" / "pictures"
                     out["missingPictures"] = [
                         name for name in src.get("commonPictures", [])
@@ -1230,12 +1269,25 @@ class Handler(SimpleHTTPRequestHandler):
         })
 
     def _game(self, rel: str) -> None:
-        if not State.game:
+        game = State.game
+        if not game:
             return self.send_error(404, "还没有打开游戏")
-        base = Path(State.game["www"]).resolve()
+        base = Path(game["www"]).resolve()
         target = (base / rel).resolve()
-        if not str(target).startswith(str(base)):
+        if rel.startswith("img/pictures/") and target.suffix.lower() in (".png", ".png_", ".rpgmvp"):
+            name = rel[len("img/pictures/"):-len(target.suffix)]
+            alias = game.get("pictureAliases", {}).get(name)
+            if alias and not target.is_file():
+                target = (base / "img/pictures" / (alias + target.suffix)).resolve()
+        if base not in target.parents:
             return self.send_error(403)
+        if rel == "js/plugins/TerraxLighting.js":
+            # 部分 MV 版本无条件安装 Quasi ABS 扩展。保留光照，仅在依赖存在时挂接。
+            data = target.read_bytes().replace(
+                b"Skill_Sequencer.prototype.update = function() {",
+                b"if (typeof Skill_Sequencer !== 'undefined' && typeof QuasiABS !== 'undefined') "
+                b"Skill_Sequencer.prototype.update = function() {", 1)
+            return self._bytes(data, "application/javascript; charset=utf-8")
         return self._file(target)
 
     def _file(self, path: Path, ctype: str | None = None) -> None:

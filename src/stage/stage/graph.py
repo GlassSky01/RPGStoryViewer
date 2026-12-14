@@ -1078,6 +1078,76 @@ def _layout(graph: Graph) -> dict[str, dict]:
 # --------------------------------------------------------------------------- 入口
 
 
+_STRING = r"""(?:'[^'\\\r\n]*'|"[^"\\\r\n]*")"""
+_PICTURE_PRELOAD = re.compile(
+    rf"ImageManager\.(?:load|p[0-9]{{3,}})Picture\(\s*{_STRING}\s*\);?")
+_PICTURE_ACTION = re.compile(r"\$gameScreen\.(showPicture|movePicture|erasePicture)\((.*)\);?")
+_PICTURE_ARG = re.compile(
+    rf"(?:{_STRING}|-?\d+(?:\.\d+)?|true|false|\$gameVariables\.value\(\d+\))")
+
+
+def _picture_script(script: str) -> bool:
+    """只识别单条图片操作，未知表达式留给静态预览。"""
+    script = script.strip()
+    if _PICTURE_PRELOAD.fullmatch(script):
+        return True
+    action = _PICTURE_ACTION.fullmatch(script)
+    if not action:
+        return False
+    args = action[2].split(",")
+    if len(args) != {"showPicture": 9, "movePicture": 9, "erasePicture": 1}[action[1]]:
+        return False
+    return all(_PICTURE_ARG.fullmatch(term.strip()) for arg in args for term in arg.split("+"))
+
+
+def _needs_map(code: int, params: list) -> bool:
+    if code in (355, 655):
+        return not (params and isinstance(params[0], str) and _picture_script(params[0]))
+    if code == 111:
+        return bool(params and params[0] in (2, 6, 12))
+    if code == 122 and len(params) >= 5:
+        # 游戏数据 7 的子项 0 是地图 ID，金币、步数等不依赖地图。
+        return params[3] == 4 or (params[3] == 3 and (
+            params[4] == 5 or (params[4] == 7 and (len(params) < 6 or params[5] == 0))))
+    return code in (123, 201, 202, 203, 204, 205, 206, 211, 212, 213, 214, 282, 283, 284, 285, 356, 357)
+
+
+def _common_preview(game: GameData, ce_id: int) -> dict:
+    needs_map = False
+    pictures = set()
+    for command in _common_commands(game, ce_id, set()):
+        code = command.get("code")
+        params = command.get("parameters") or []
+        if code == 231 and len(params) > 1 and isinstance(params[1], str) and params[1]:
+            pictures.add(params[1])
+        if _needs_map(code, params):
+            needs_map = True
+    return {"needsMap": needs_map, "commonPictures": sorted(pictures)}
+
+
+def refresh_common_previews(www, payload: dict) -> None:
+    """从 v21 缓存升级时只需重新判断公共事件，节点和指令段都没变。"""
+    nodes = [n for n in payload["nodes"] if (n.get("source") or {}).get("commonId")]
+    if not nodes:
+        return
+    game = GameData(www, www / "data", www / "img")
+    events = json.loads((game.data_dir / "CommonEvents.json").read_text("utf-8-sig"))
+    game.common_events = {event["id"]: event for event in events if event}
+    interp = Interpreter(game)
+    for node in nodes:
+        src = node["source"]
+        if src["commonId"] not in game.common_events:
+            raise ValueError("公共事件列表已变化")
+        src.update(_common_preview(game, src["commonId"]))
+        if node.get("lines"):
+            # 旧版 232 的透明度被当作混合模式，静态预览前重算逐句图片。
+            lines = interp.run(game.common_events[src["commonId"]]["list"], src)
+            if len(lines) != len(node["lines"]):
+                raise ValueError("公共事件对白已变化")
+            for cached, line in zip(node["lines"], lines):
+                cached["p"] = [p.to_dict() for p in line.pics]
+
+
 def _iter_units(game: GameData):
     """枚举所有执行单元：(ctx, cmds, page)。"""
     for map_id in sorted(game.maps):
@@ -1116,19 +1186,6 @@ def _iter_units(game: GameData):
             continue
         ce = game.common_events[ce_id]
         cmds = ce.get("list") or []
-        needs_map = False
-        pictures = set()
-        for command in _common_commands(game, ce_id, set()):
-            code = command.get("code")
-            params = command.get("parameters") or []
-            if code == 231 and len(params) > 1 and isinstance(params[1], str) and params[1]:
-                pictures.add(params[1])
-            if (code in (123, 201, 202, 203, 204, 205, 206, 211, 212, 213, 214, 282, 283, 284, 285, 355, 356, 357)
-                    or (code == 111 and params and params[0] in (2, 6, 12))
-                    or (code == 122 and len(params) >= 5
-                        and (params[3] == 4 or (params[3] == 3 and params[4] in (5, 7))))):
-                # 脚本和插件也可能读取地图，缺少来源时不在空地图上执行。
-                needs_map = True
         yield (
             {
                 "map": 0,
@@ -1138,8 +1195,7 @@ def _iter_units(game: GameData):
                 "page": 0,
                 "unit": "common",
                 "commonId": ce_id,
-                "needsMap": needs_map,
-                "commonPictures": sorted(pictures),
+                **_common_preview(game, ce_id),
                 "conditions": {},
             },
             cmds,

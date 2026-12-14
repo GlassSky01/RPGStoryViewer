@@ -67,7 +67,7 @@
     var s = String(msg == null ? '' : msg).replace(/\s+/g, ' ').slice(0, 300);
     if (!s) return;
     if (ERRS.length > 300) ERRS.shift();
-    if (ERRS.length && ERRS[ERRS.length - 1].msg === s) {
+    if (ERRS.length && ERRS[ERRS.length - 1].where === where && ERRS[ERRS.length - 1].msg === s) {
       ERRS[ERRS.length - 1].n = (ERRS[ERRS.length - 1].n || 1) + 1;
       return;
     }
@@ -126,7 +126,8 @@
     // 带上相对启动的毫秒数，排障/测耗时用（不影响逻辑）
     var t = S.traceBase || (S.traceBase = (window.performance && performance.now) ? performance.now() : Date.now());
     var now = (window.performance && performance.now) ? performance.now() : Date.now();
-    if (S.trace.length < 40) S.trace.push(Math.round(now - t) + 'ms ' + x);
+    if (S.trace.length >= 40) S.trace.shift();
+    S.trace.push(Math.round(now - t) + 'ms ' + x);
   }
 
   // ---------------------------------------------------------------- 通信
@@ -234,6 +235,10 @@
       };
     }
     if (window.ImageManager && ImageManager.loadPicture) {
+      var alias = window.stageLoadAlias;
+      if (alias && !ImageManager[alias]) {
+        ImageManager[alias] = function () { return this.loadPicture.apply(this, arguments); };
+      }
       var loadPicture = ImageManager.loadPicture;
       ImageManager.loadPicture = function (name) {
         var missing = S.node && S.node.missingPictures;
@@ -384,11 +389,10 @@
       }
     }
 
-    // 生成器为了省体积没上传 img/titles1（20+ MB）。
-    // 但启动流程还是会进一次 Scene_Title 去加载标题图，加载失败就弹
-    // "Loading Error: Failed to load: img/titles1/title.png"。
-    // 反正马上就跳 Scene_Map，直接把标题场景掏空。
-    if (window.Scene_Title) {
+    // MV 在 driver 之后加载插件。等插件注册完再一起替换标题方法，避免
+    // WindowChange 等插件在空标题场景上调用 centerSprite(undefined)。
+    function blankTitle() {
+      if (!window.Scene_Title) return;
       Scene_Title.prototype.create = function () {
         Scene_Base.prototype.create.call(this);
       };
@@ -403,6 +407,11 @@
         return Scene_Base.prototype.isBusy.call(this);
       };
       trace('blankTitle');
+    }
+    if (typeof (window.SceneManager || {}).requestUpdate === 'function' && document.readyState !== 'complete') {
+      window.addEventListener('load', blankTitle, { once: true });
+    } else {
+      blankTitle();
     }
 
     // ---- 把事件页里的指令「真的跑起来」时用到的两个钩子 -------------------
@@ -430,6 +439,17 @@
       Window_Message.prototype.isTriggered = function () {
         if (S.ff) return true;
         return origTrig.call(this);
+      };
+
+      // 静态预览的解释器只有一句。让引擎先处理打字加速和分页，
+      // 仅在用户确认了最后一页时接上下一句。
+      var origInput = Window_Message.prototype.updateInput;
+      Window_Message.prototype.updateInput = function () {
+        var atEnd = this.pause && !this._textState && S.staticLine != null &&
+          S.node && !S.loading && !S.genMode && !S.ff && !S.paused;
+        var handled = origInput.call(this);
+        if (atEnd && !this.pause && !$gameMessage.isBusy()) next();
+        return handled;
       };
     }
 
@@ -581,6 +601,67 @@
       return path.join('.');
     }
 
+    // 生成时第一次按默认路径走。循环再次到达同一选项时，优先走直接
+    // 执行「跳出循环」的分支，不能把内层条件或嵌套选项的退出当成必然退出。
+    function generationChoice(it, cmd) {
+      var key = commandKey(it);
+      // “继续”有时会再次调用尚未返回的上层公共事件。生成器可走作者
+      // 指定的取消选项，避免重复进入同一段。正常预览仍由玩家选择。
+      var cancel = cmd.parameters[1];
+      if (cancel > 0 && cancel < cmd.parameters[0].length) {
+        var first = false;
+        for (var j = it._index + 1; j < it._list.length; j++) {
+          var branch = it._list[j];
+          if (branch.indent === cmd.indent) {
+            if (branch.code !== 402 || branch.parameters[0] !== 0) break;
+            first = true;
+          } else if (first && branch.indent === cmd.indent + 1 && branch.code === 117) {
+            var called = $dataCommonEvents[branch.parameters[0]];
+            for (var parent = S.active; called && parent; parent = parent._childInterpreter) {
+              if (parent._list === called.list) {
+                trace('recursiveChoice:' + key + ':' + cancel);
+                return cancel;
+              }
+            }
+          }
+        }
+      }
+      if (S.genChoices.has(key)) {
+        var choice = null;
+        var switches = new Map();
+        for (var i = it._index + 1; i < it._list.length; i++) {
+          var next = it._list[i];
+          if (next.indent === cmd.indent) {
+            if (next.code === 404) {
+              // 有些循环在选项结束后统一检查退出开关：404 → 111 → 113。
+              var test = it._list[i + 1], exit = it._list[i + 2];
+              if (test && test.code === 111 && test.indent === cmd.indent &&
+                  test.parameters[0] === 0 && exit && exit.code === 113 &&
+                  exit.indent === cmd.indent + 1) {
+                var flag = test.parameters[1];
+                for (var entry of switches) {
+                  if (entry[1].get(flag) === test.parameters[2]) return entry[0];
+                }
+              }
+              break;
+            }
+            choice = next.code === 402 ? next.parameters[0] : null;
+          } else if (choice !== null && next.indent === cmd.indent + 1) {
+            if (next.code === 113) {
+              trace('loopExit:' + key + ':' + choice);
+              return choice;
+            }
+            if (next.code === 121 && next.parameters[0] === next.parameters[1]) {
+              if (!switches.has(choice)) switches.set(choice, new Map());
+              switches.get(choice).set(next.parameters[0], next.parameters[2]);
+            }
+          }
+        }
+      }
+      S.genChoices.add(key);
+      return S.pickChoice || 0;
+    }
+
     var origExec = Game_Interpreter.prototype.executeCommand;
     Game_Interpreter.prototype.executeCommand = function () {
       // 117 调公共事件时，真正的指令跑在子解释器里；判定要顺着解释器栈找
@@ -607,7 +688,7 @@
           return true;
         }
         if (!S.genPre && cr && cr.code === 102) {
-          this._branch[this._indent] = S.pickChoice || 0;
+          this._branch[cr.indent || 0] = generationChoice(this, cr);
           this._index++;
           return true;
         }
@@ -616,7 +697,10 @@
         var result = origExec.call(this);
         if (cr.code === 204 && result) finishScroll();
         var params = cr.parameters;
-        if (cr.code === 232 && params[11]) {
+        if (cr.code === 230 && S.phase === 'run' && this !== S.active) {
+          // 深层公共事件的纯等待也要快进。保留一次让帧，不改变移动路线等等待模式。
+          this._waitCount = Math.min(this._waitCount, 1);
+        } else if (cr.code === 232 && params[11]) {
           finishPictureMove($gameScreen.picture(params[0]));
           this._waitCount = 0;
         } else if (cr.code === 234 && params[3]) {
@@ -676,7 +760,7 @@
           }
           // 每读到一句就在内存里留一份「这句还没显示」的世界，
           // 往回翻的时候直接摆回去，不用从页首重放
-          if (!S.genMode) pushCheckpoint(this, dp0, ci0);
+          if (!S.genMode) pushCheckpoint(this, dp0, ci0, key);
           var r0 = origExec.call(this);
           // command101 在消息还没空出来时会「不推进下标」原地重试，
           // 只有下标真的变了才算这一句被执行过
@@ -1388,6 +1472,7 @@
         mw._closing = false;
         mw._openness = 0;
         mw._textState = null;
+        if (force) mw._waitCount = 0;
       }
       if (force || showing || busy) $gameMessage.clear();
     } catch (e) {}
@@ -1694,9 +1779,9 @@
   // 快进时一条 101 可能被下一条挤掉（文本被 $gameMessage.clear 清走），
   // 按消息次数记就会错位，越跳越乱。
 
-  function pushCheckpoint(it, d, cmd) {
+  function pushCheckpoint(it, d, cmd, key) {
     try {
-      var l = lineOfPos(d, cmd, S.line, commandKey(it));
+      var l = lineOfPos(d, cmd, S.line, key);
       if (l < 0) return;                     // 这句不在静态表里，不录
       var last = S.cache.length ? S.cache[S.cache.length - 1] : null;
       if (last && last.l === l && last.i === cmd && last.d === d) return;  // 重跑同一句，别重复存
@@ -1717,7 +1802,7 @@
         st: snap(),
       });
       if (S.cache.length > 300) S.cache.shift();
-    } catch (e) {}
+    } catch (e) { captureErr('warn', 'checkpoint ' + key + ': ' + e); }
   }
 
   function nearestBefore(line) {
@@ -1883,6 +1968,11 @@
     }, 400);
   }
 
+  // 旧图缓存曾将透明度写入混合模式。无效值会使 PIXI 停止渲染。
+  function pictureBlend(p) {
+    return [0, 1, 2, 3].indexOf(p.blend) >= 0 ? p.blend : 0;
+  }
+
   // 前缀跑不下去时退回老办法：直接跳到 startCmd，首帧图片手工摆
   function fallbackJump(reason) {
     var node = S.node;
@@ -1903,7 +1993,7 @@
           p.sx === undefined ? 100 : p.sx,
           p.sy === undefined ? 100 : p.sy,
           p.opacity === undefined ? 255 : p.opacity,
-          p.blend || 0
+          pictureBlend(p)
         );
       } catch (e) {}
     });
@@ -1939,6 +2029,8 @@
     var i = Math.max(0, Math.min(S.lines.length - 1, lineIdx));
     // 上一条消息还开着的话，command101 会一直 isBusy() 卡在下标 0
     stopReplay();
+    // 清空消息队列后，窗口仍可能停在上一句的按键等待中。
+    hardClearMessage(true);
     S.phase = 'node';
     S.line = i;
     S.staticLine = i;      // 这一句是静态摆的（引擎在当前状态下走不到）
@@ -1963,7 +2055,7 @@
           p.sx === undefined ? 100 : p.sx,
           p.sy === undefined ? 100 : p.sy,
           p.opacity === undefined ? 255 : p.opacity,
-          p.blend || 0,
+          pictureBlend(p),
         ],
       });
     });
@@ -2061,14 +2153,13 @@
     var top = Math.max(0, S.lines.length);
     i = Math.max(0, Math.min(top, i | 0));
     if (!S.node) return;
+    if (S.loading) {
+      S.pendingJump = i;
+      return;
+    }
     if (S.mode !== 'event') {
       // 退化模式（逐句摆状态）没有指令下标，走老路
       replay(Math.min(i, Math.max(0, S.lines.length - 1)));
-      return;
-    }
-    // 还在进地图：这张图的事件数据还没到，先记下来，等 start() 一次性跑过去
-    if (S.loading) {
-      S.pendingJump = i;
       return;
     }
     unitListFor(S.node);
@@ -2093,7 +2184,6 @@
     // 已经证明引擎走不到（条件分支没选它 / 公共事件里的句子定位不到）：直接静态摆，
     // 不再跑一遍「快进 → 页尾 → miss → 回退到第 1 句」那条路。
     if (S.dead[i]) {
-      hardClearMessage(true);
       applyState(i);
       return;
     }
@@ -2253,12 +2343,19 @@
             notify('error');
             endGo();
           }, src.anchor, src.replayParent ? src.dir : undefined);
-        } else if (src.commonId && !src.needsMap) {
+        } else if (src.commonId) {
           // 引擎的空地图保留原生消息窗、图片和淡入淡出，同时没有地图事件。
           enterMap(0, 0, 0, 0, [], function () {
             $gameScreen.clear();
             node.state = snap();
+            // 没有调用地图时仅重放解析出的逐句图片和对白，不执行原事件。
+            if (src.needsMap) {
+              S.mode = 'state';
+              S.previewRules = null;
+              S.enterKey = null;
+            }
             start();
+            if (src.needsMap && tok === S.tok) notify('ready', S.line);
           }, tok, function (why) {
             S.loading = false;
             S.error = 'enter-' + why;
@@ -2267,7 +2364,7 @@
           });
         } else {
           S.loading = false;
-          S.error = src.needsMap ? '这个公共事件需要原游戏的地图环境' : 'no-map';
+          S.error = 'no-map';
           notify('error');
           endGo();
         }
@@ -2653,6 +2750,7 @@
           S.mode = 'event';
           S.ff = true;
           S.phase = 'run';
+          S.genChoices = new Set();
           S.pickChoice = S.pickChoice || 0;
           S.routeFrames = 0;
           S.routeStuck = 0;
@@ -2680,7 +2778,13 @@
           S.phase = 'idle';
           S.genMode = false;
           trace('unit:' + (why || 'end') + ':' + ($gameMap ? $gameMap.mapId() : -1));
-          if (why === 'end') settleGenerationVisuals();
+          if (why !== 'end') {
+            if (S.active) S.active.clear();
+            S.active = null;
+            stopReplay();
+            return finish(why, null);
+          }
+          settleGenerationVisuals();
           var screen = $gameScreen;
           var fadeFrames = Math.max(screen._fadeInDuration, screen._fadeOutDuration);
           // 页已执行完且画面收起时，走完普通淡入淡出的剩余帧即可取快照。
@@ -2710,15 +2814,18 @@
           if (tok !== S.tok) return;
           if (unitDone) return;
           var it = S.active;
-          var idx = it ? it._index : -1;
           if (it && !chainRunning(it)) return finishUnit('end');
+          var idx = '';
+          for (var child = it; child; child = child._childInterpreter) {
+            idx += '/' + child._index + ':' + child._waitCount;
+          }
           if (idx === lastIdx) {
             stall++;
           } else {
             lastIdx = idx;
             stall = 0;
           }
-          // 卡住（被墙拦住、等一个不会来的输入）就别耗着了，按当前状态收尾
+          // 主解释器等待公共事件时下标不变，子解释器仍可能在执行或倒计时。
           if (stall > 120 && Date.now() - started > 2500) return finishUnit('stall@' + idx);
           if (Date.now() - started > 90000) return finishUnit('timeout');
           setTimeout(waitUnit, 50);
@@ -2944,6 +3051,11 @@
     waitFor(
       booted,
       function () {
+        // MZ 在 Scene_Boot.resizeScreen 中应用游戏的窗口倍率。预览由外层
+        // iframe 统一缩放，内部画布要保持原始分辨率，否则会被裁切。
+        if (window.Graphics && typeof Graphics.defaultScale === 'number' && Graphics.defaultScale !== 1) {
+          Graphics.defaultScale = 1;
+        }
         try {
           if (window.$gameScreen) $gameScreen.clear();
         } catch (e) {}
