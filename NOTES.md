@@ -53,11 +53,11 @@
 先完整复制游戏目录，再从项目根目录运行以下命令。
 
 ```powershell
-python -m pip install Pillow numpy soundfile
+python -m pip install Pillow numpy soundfile imageio-ffmpeg
 python tools\clean_game.py "D:\Games\Example" "D:\Games\Example-clean"
 ```
 
-工具替换副本的部分文本和图片，将音效静音，并同步更新资源引用。背景音乐等部分素材仍会保留，测试副本用于本地验证。历史排障记录可通过 `git show 4368677:NOTES.md` 查看。
+工具支持 MV / MZ 标准加密资源，替换部分文本、`img/pictures` 图片和该目录及 `movies` 中的 MP4 / WebM 视频，更新资源引用并清除旧剧情图缓存。默认仅将 SE 静音，追加 `--mute-all` 可同时将 BGM、BGS 和 ME 静音。使用未经处理的完整副本，避免重复转换。其他目录仍可能包含原素材，副本仅用于本地验证。历史排障记录可通过 `git show 4368677:NOTES.md` 查看。
 
 ## 待办
 

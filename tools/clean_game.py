@@ -7,6 +7,10 @@
 映射表写到 <副本>_clean_map.json。
 """
 import argparse
+import io
+import subprocess
+import sys
+import tempfile
 import json
 import re
 import shutil
@@ -16,20 +20,24 @@ import numpy as np
 import soundfile as sf
 from PIL import Image, ImageDraw, ImageFont
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "cg-extract"))
+from rpgcg.crypto import decrypt, encrypt, is_encrypted_file
+
 BG, FG = (38, 52, 74), (235, 240, 250)
 FONT = r"C:\Windows\Fonts\msgothic.ttc"
 KANA = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホ"
 ESC = re.compile(r"\\[A-Za-z]+\[[^\]]*\]|\\.", re.S)
 
-PHOTO_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
-AUDIO_EXT = (".ogg", ".m4a", ".wav", ".mp3")
+PHOTO_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".png_", ".rpgmvp")
+VIDEO_EXT = (".mp4", ".webm")
+AUDIO_EXT = (".ogg", ".m4a", ".wav", ".mp3", ".ogg_", ".m4a_", ".rpgmvo", ".rpgmvm")
 
 
 def scan(root: Path, sub: str, exts):
     d = root / sub
     if not d.is_dir():
         return []
-    return sorted(p for p in d.rglob("*") if p.suffix.lower() in exts)
+    return sorted(p for p in d.rglob("*") if p.is_file() and p.suffix.lower() in exts)
 
 
 def _plate(w: int, h: int, label: str):
@@ -45,52 +53,101 @@ def _plate(w: int, h: int, label: str):
     return out
 
 
-def clean_pictures(src: Path, dst: Path, mapping: dict) -> int:
-    files = scan(src, "img/pictures", PHOTO_EXT)
-    outdir = dst / "img" / "pictures"
-    if outdir.is_dir():
-        shutil.rmtree(outdir)
+def clean_pictures(src: Path, dst: Path, mapping: dict, key: bytes) -> int:
+    sub = "img/pictures"
+    files = scan(src, sub, PHOTO_EXT)
+    outdir = dst / sub
     outdir.mkdir(parents=True, exist_ok=True)
-    n = 0
     for i, p in enumerate(files, 1):
+        rel = p.relative_to(src / sub).with_suffix("").as_posix()
+        if rel in mapping["pic"]:
+            raise ValueError(f"图片资源重名：{rel}")
         name = "p%03d" % i
+        encrypted = is_encrypted_file(p)
+        with p.open("rb") as stream:
+            source = io.BytesIO(decrypt(stream.read(), key)) if encrypted else stream
+            with Image.open(source) as im:
+                size = im.size
+        buf = io.BytesIO()
+        _plate(*size, name).save(buf, format="PNG")
+        raw = buf.getvalue()
+        suffix = p.suffix.lower() if encrypted else ".png"
+        (outdir / (name + suffix)).write_bytes(encrypt(raw, key) if encrypted else raw)
+        mapping["pic"][rel] = name
+    return len(files)
+
+
+def clean_videos(src: Path, dst: Path, mapping: dict) -> int:
+    files = [(sub, p) for sub in ("movies", "img/pictures")
+             for p in scan(src, sub, VIDEO_EXT)]
+    if not files:
+        return 0
+    try:
+        import imageio_ffmpeg as ff
+    except ImportError:
+        raise ValueError("发现视频，请先运行 python -m pip install imageio-ffmpeg") from None
+    names = mapping["movie"]
+    for sub, p in files:
+        rel = p.relative_to(src / sub).with_suffix("").as_posix()
+        name = names.setdefault(rel, mapping["pic"].get(rel, "v%03d" % (len(names) + 1)))
+        suffix = p.suffix.lower()
+        target = dst / sub / (name + suffix)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        frames = ff.read_frames(str(p))
         try:
-            w, h = Image.open(p).size
-        except Exception:
-            continue
-        _plate(w, h, name).save(outdir / (name + ".png"))
-        rel = p.relative_to(src / "img" / "pictures").as_posix()
-        mapping["pic"][rel.rsplit(".", 1)[0]] = name
-        n += 1
-    return n
+            meta = next(frames)
+        finally:
+            frames.close()
+        w, h = meta["size"]
+        duration = meta["duration"]
+        if not 0 < duration < float("inf"):
+            raise ValueError(f"无法确定视频时长：{p}")
+        codec = ["libvpx", "-deadline", "realtime"] if suffix == ".webm" else ["libx264", "-preset", "ultrafast"]
+        subprocess.run([ff.get_ffmpeg_exe(), "-v", "error", "-f", "lavfi", "-i",
+                        f"color=c=0x26344a:s={w}x{h}:r=10:d={duration}", "-an",
+                        "-c:v", *codec, str(target)], check=True)
+    return len(files)
 
 
-def clean_audio(src: Path, dst: Path, mapping: dict) -> int:
+def silent_audio(suffix: str) -> bytes:
+    if suffix in (".m4a", ".m4a_", ".rpgmvm"):
+        import imageio_ffmpeg as ff
+        return subprocess.check_output([ff.get_ffmpeg_exe(), "-v", "error", "-f", "lavfi",
+            "-i", "anullsrc=r=44100:cl=mono", "-t", "0.25", "-c:a", "aac",
+            "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"])
+    buf = io.BytesIO()
+    fmt = {".wav": "WAV", ".mp3": "MP3"}.get(suffix, "OGG")
+    sf.write(buf, np.zeros(11025, dtype="float32"), 44100, format=fmt)
+    return buf.getvalue()
+
+
+def clean_audio(src: Path, dst: Path, mapping: dict, key: bytes, copy: Path, mute_all: bool):
+    # 同名 SE/BGS 以及同一音频的多种格式共用新名，避免引用表相互覆盖。
+    names = {**mapping["pic"], **mapping["movie"]}
+    silence, moves = {}, []
     n = 0
-    for sub, kind, prefix, silence in (
-        ("audio/se", "se", "s", True),
-        ("audio/bgm", "bgm", "b", False),
-        ("audio/bgs", "bgs", "g", False),
-        ("audio/me", "me", "m", False),
-    ):
-        files = scan(src, sub, AUDIO_EXT)
-        outdir = dst / sub
-        if outdir.is_dir():
-            shutil.rmtree(outdir)
-        outdir.mkdir(parents=True, exist_ok=True)
-        for i, p in enumerate(files, 1):
-            name = "%s%03d" % (prefix, i)
-            tgt = outdir / (name + p.suffix.lower())
-            if silence:
-                sf.write(str(tgt), np.zeros(11025, dtype="float32"), 44100,
-                         format="OGG", subtype="VORBIS")
+    for kind, prefix in (("se", "s"), ("bgm", "b"), ("bgs", "g"), ("me", "m")):
+        sub = "audio/" + kind
+        for i, p in enumerate(scan(src, sub, AUDIO_EXT), 1):
+            rel = p.relative_to(src / sub).with_suffix("").as_posix()
+            name = names.setdefault(rel, "%s%03d" % (prefix, i))
+            suffix = p.suffix.lower()
+            target = dst / sub / (name + suffix)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "se" or mute_all:
+                if suffix not in silence:
+                    raw = silent_audio(suffix)
+                    silence[suffix] = encrypt(raw, key) if is_encrypted_file(p) else raw
+                target.write_bytes(silence[suffix])
             else:
-                shutil.copyfile(p, tgt)
-            # 引用里可能带子目录（如 "追加/xxx"），键要用相对路径去扩展名
-            rel = p.relative_to(src / sub).as_posix().rsplit(".", 1)[0]
+                # 仅改副本中的文件名，保持背景音频字节不变。
+                original = copy / p.relative_to(src)
+                if not original.is_file():
+                    raise ValueError(f"副本缺少音频，请重新完整复制游戏：{original}")
+                moves.append((original, target))
             mapping[kind][rel] = name
             n += 1
-    return n
+    return n, moves
 
 
 def gibberish(s: str) -> str:
@@ -162,10 +219,7 @@ def walk_cmds(o):
 def clean_text(data: Path) -> int:
     n = 0
     for f in sorted(data.glob("*.json")):
-        try:
-            j = json.loads(f.read_text(encoding="utf-8-sig"))
-        except Exception:
-            continue
+        j = json.loads(f.read_text(encoding="utf-8-sig"))
         walk_cmds(j)
         walk_text(j)
         # System.json 里还有编辑器的开关/变量名（调试菜单会显示）
@@ -187,14 +241,11 @@ def rewrite_refs(data: Path, mapping: dict) -> int:
     都是同一个名字但不在指令里。漏一个就是启动时 404 → 主循环停住（标题画面卡死）。
     """
     tbl = {}
-    for k in ("pic", "se", "bgm", "bgs", "me"):
+    for k in mapping:
         tbl.update(mapping[k])
     n = 0
     for f in sorted(data.glob("*.json")):
-        try:
-            j = json.loads(f.read_text(encoding="utf-8-sig"))
-        except Exception:
-            continue
+        j = json.loads(f.read_text(encoding="utf-8-sig"))
 
         def walk(o):
             nonlocal n
@@ -233,7 +284,7 @@ def clean_states(web: Path, mapping: dict) -> int:
     if not p.is_file():
         return 0
     tbl = {}
-    for k in ("pic", "se", "bgm", "bgs", "me"):
+    for k in mapping:
         tbl.update(mapping[k])
     n = 0
 
@@ -278,7 +329,7 @@ def rewrite_plugins(web: Path, mapping: dict) -> int:
     except Exception:
         return 0
     allm = {}
-    for k in ("pic", "se", "bgm", "bgs", "me"):
+    for k in mapping:
         allm.update(mapping[k])
     n = 0
 
@@ -309,6 +360,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="处理已复制的 RPG Maker MV / MZ 测试副本。")
     parser.add_argument("source", type=Path)
     parser.add_argument("copy", type=Path)
+    parser.add_argument("--mute-all", action="store_true", help="将四类音频全部替换为静音")
     args = parser.parse_args()
     src, dst = args.source.resolve(), args.copy.resolve()
     if src == dst or src in dst.parents or dst in src.parents:
@@ -320,20 +372,68 @@ def main() -> int:
         parser.error(f"原游戏缺少 data/System.json：{src}")
     if not (web_dst / "data" / "System.json").is_file():
         parser.error(f"副本缺少 data/System.json，请先复制游戏：{dst}")
-    data = web_dst / "data"
-    mapping = {"pic": {}, "se": {}, "bgm": {}, "bgs": {}, "me": {}}
+    system = json.loads((web_src / "data/System.json").read_text("utf-8-sig"))
+    dest_system = json.loads((web_dst / "data/System.json").read_text("utf-8-sig"))
+    for field in ("encryptionKey", "hasEncryptedAudio", "hasEncryptedImages"):
+        if system.get(field) != dest_system.get(field):
+            parser.error(f"原游戏与副本加密设置不一致：{field}")
+    key = bytes.fromhex(system.get("encryptionKey") or "")
+    mapping = {kind: {} for kind in ("pic", "se", "bgm", "bgs", "me", "movie")}
 
-    npics = clean_pictures(web_src, web_dst, mapping)
-    naud = clean_audio(web_src, web_dst, mapping)
-    nref = rewrite_refs(data, mapping)
-    nst = clean_states(web_dst, mapping)
-    nplug = rewrite_plugins(web_dst, mapping)
-    nfile = clean_text(data)
+    # 所有转换成功后才写回。只移除有替代品的文件，保留未知格式。
+    with tempfile.TemporaryDirectory(dir=web_dst.parent) as tmp:
+        stage = Path(tmp)
+        data = stage / "data"
+        data.mkdir()
+        for f in (web_dst / "data").glob("*.json"):
+            shutil.copyfile(f, data / f.name)
+        for rel in ("js/plugins.js", ".stage/states.jsonl"):
+            if (web_dst / rel).is_file():
+                (stage / rel).parent.mkdir(exist_ok=True)
+                shutil.copyfile(web_dst / rel, stage / rel)
+
+        npics = clean_pictures(web_src, stage, mapping, key)
+        nvideo = clean_videos(web_src, stage, mapping)
+        naud, moves = clean_audio(web_src, stage, mapping, key, web_dst, args.mute_all)
+        if not (npics or naud or nvideo):
+            parser.error("未识别到可处理的图片、视频或音频，副本未修改。")
+        nref = rewrite_refs(data, mapping)
+        nst = clean_states(stage, mapping)
+        nplug = rewrite_plugins(stage, mapping)
+        nfile = clean_text(data)
+
+        for original, target in moves:
+            try:
+                target.hardlink_to(original)
+            except OSError:  # exFAT 等不支持硬链接
+                shutil.copyfile(original, target)
+        old = set()
+        groups = [("img/pictures", PHOTO_EXT, "pic"), ("img/pictures", VIDEO_EXT, "movie"),
+                  ("movies", VIDEO_EXT, "movie")]
+        groups.extend((f"audio/{k}", AUDIO_EXT, k) for k in ("se", "bgm", "bgs", "me"))
+        for sub, exts, kind in groups:
+            for p in scan(web_src, sub, exts):
+                stem = p.relative_to(web_src / sub).with_suffix("").as_posix()
+                suffix = ".png" if kind == "pic" and not is_encrypted_file(p) else p.suffix.lower()
+                output = stage / sub / (mapping[kind][stem] + suffix)
+                if not output.is_file() or not output.stat().st_size:
+                    raise ValueError(f"缺少转换后的资源：{output}")
+                old.add(p.relative_to(web_src))
+        outputs = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
+        for rel in outputs:
+            target = web_dst / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            (stage / rel).replace(target)
+        for rel in old - outputs:
+            (web_dst / rel).unlink(missing_ok=True)
+        # 图缓存中仍有原始文本和资源名，下次导入时重建。
+        for cache in ("bundle.json", "meta.json"):
+            (web_dst / ".stage" / cache).unlink(missing_ok=True)
 
     out = dst.parent / (dst.name + "_clean_map.json")
     out.write_text(json.dumps(mapping, ensure_ascii=False, indent=1), encoding="utf-8")
-    print("pics %d, audio %d, refs %d, states %d, plugin %d, json %d"
-          % (npics, naud, nref, nst, nplug, nfile))
+    print("pics %d, videos %d, audio %d, refs %d, states %d, plugin %d, json %d"
+          % (npics, nvideo, naud, nref, nst, nplug, nfile))
     print("map:", out)
     return 0
 

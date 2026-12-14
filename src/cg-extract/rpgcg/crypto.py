@@ -1,10 +1,4 @@
-"""MV/MZ 图片解密（.rpgmvp / .png_ 等）。
-
-MV 加密格式：16 字节伪头 + 用 encryptionKey 循环 XOR 的原始图像。
-伪头固定为：52 50 47 4D 56 00 00 00 00 03 01 00 00 00 00 00
-
-v1 默认不启用（样本未加密），保留给以后遇到加密工程时用。
-"""
+"""RPG Maker MV/MZ 资源封装。固定头之后只有前 16 字节与密钥异或。"""
 
 from __future__ import annotations
 
@@ -12,25 +6,27 @@ from pathlib import Path
 
 MV_HEADER = bytes([0x52, 0x50, 0x47, 0x4D, 0x56, 0x00, 0x00, 0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00])
 
-ENCRYPTED_EXTS = {".rpgmvp", ".rpgmvo", ".png_", ".m4a_", ".ogg_"}
+ENCRYPTED_EXTS = {".rpgmvp", ".rpgmvo", ".rpgmvm", ".png_", ".m4a_", ".ogg_"}
 
 
 def is_encrypted_file(path: Path) -> bool:
     return path.suffix.lower() in ENCRYPTED_EXTS
 
 
+def _xor_prefix(body: bytes, key: bytes) -> bytes:
+    if len(key) != 16 or len(body) < 16:
+        raise ValueError("需要 16 字节的 encryptionKey 和至少 16 字节的资源内容")
+    return bytes(a ^ b for a, b in zip(body[:16], key)) + body[16:]
+
+
 def decrypt(data: bytes, key: bytes) -> bytes:
-    if not key:
-        raise ValueError("缺少 encryptionKey，无法解密")
-    if data[:16] == MV_HEADER:
-        body = data[16:]
-    else:
-        body = data
-    klen = len(key)
-    out = bytearray(len(body))
-    for i, b in enumerate(body):
-        out[i] = b ^ key[i % klen]
-    return bytes(out)
+    if not data.startswith(MV_HEADER):
+        raise ValueError("无效的 RPG Maker 资源头")
+    return _xor_prefix(data[16:], key)
+
+
+def encrypt(data: bytes, key: bytes) -> bytes:
+    return MV_HEADER + _xor_prefix(data, key)
 
 
 def decrypt_file(path: Path, key: bytes, out_path: Path) -> Path:
