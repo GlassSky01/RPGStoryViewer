@@ -1146,7 +1146,7 @@ class Handler(SimpleHTTPRequestHandler):
         port = self.server.server_port
         origin = self.headers.get("Origin")
         if origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
-            return self._json({"ok": False, "error": "请从 StoryGraph 首页打开选择窗口"}, status=403)
+            return self._json({"ok": False, "error": "请从 RPGStoryViewer 首页打开选择窗口"}, status=403)
         if sys.platform != "win32":
             return self._json({"ok": False, "error": "此系统无法打开文件夹选择窗口，请输入游戏路径"})
         if not GAME_PICKER_LOCK.acquire(blocking=False):

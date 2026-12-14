@@ -1,6 +1,6 @@
-# StoryGraph
+# RPGStoryViewer
 
-StoryGraph 将 RPG Maker MV / MZ 游戏的对白事件页整理成剧情图，并在游戏原引擎中回放选中的节点。
+RPGStoryViewer 将 RPG Maker MV / MZ 游戏的对白事件页整理成剧情图，并在游戏原引擎中回放选中的节点。
 
 ## 快速开始
 
