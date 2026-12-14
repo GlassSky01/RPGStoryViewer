@@ -54,6 +54,16 @@ class CleanGameTest(unittest.TestCase):
         self.assertTrue(pic.exists())
         self.assertFalse((self.dst / pic.relative_to(self.src)).exists())
 
+    def test_resource_names_do_not_rewrite_script_identifiers_or_prefixes(self):
+        data = self.src / "data"
+        path = data / "Map001.json"
+        script = """ImageManager.loadPicture('load'); show("prefix" + n, "prefix1");"""
+        path.write_text(json.dumps({"code": 355, "parameters": [script]}), encoding="utf8")
+        mapping = {"pic": {"load": "p001", "prefix": "p002", "prefix1": "p003"}}
+        self.assertEqual(clean.rewrite_refs(data, mapping), 2)
+        result = json.loads(path.read_text("utf8"))["parameters"][0]
+        self.assertEqual(result, """ImageManager.loadPicture('p001'); show("prefix" + n, "p003");""")
+
     def test_invalid_picture_leaves_copy_intact(self):
         folder = Path("img/pictures")
         (self.src / folder / "bad.png_").write_bytes(b"bad header")

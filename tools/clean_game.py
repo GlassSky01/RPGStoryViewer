@@ -233,6 +233,9 @@ def clean_text(data: Path) -> int:
     return n
 
 
+JS_STRING = re.compile(r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")""")
+
+
 def rewrite_refs(data: Path, mapping: dict) -> int:
     """所有字符串按「旧名 → 新名」精确替换。
 
@@ -244,6 +247,18 @@ def rewrite_refs(data: Path, mapping: dict) -> int:
     for k in mapping:
         tbl.update(mapping[k])
     n = 0
+
+    def replace_literal(match):
+        nonlocal n
+        literal = match[0]
+        name = literal[1:-1]
+        # 不改方法名、变量名或动态拼接的文件名前缀。
+        if (name not in tbl or match.string[match.end():].lstrip().startswith("+")
+                or match.string[:match.start()].rstrip().endswith("+")):
+            return literal
+        n += 1
+        return literal[0] + tbl[name] + literal[-1]
+
     for f in sorted(data.glob("*.json")):
         j = json.loads(f.read_text(encoding="utf-8-sig"))
 
@@ -253,12 +268,8 @@ def rewrite_refs(data: Path, mapping: dict) -> int:
                 code = o.get("code")
                 p = o.get("parameters")
                 if code in (355, 655) and isinstance(p, list) and p and isinstance(p[0], str):
-                    s = p[0]
-                    for old in sorted(tbl, key=len, reverse=True):
-                        if len(old) >= 4 and old in s:
-                            s = s.replace(old, tbl[old])
-                            n += 1
-                    p[0] = s
+                    p[0] = JS_STRING.sub(replace_literal, p[0])
+                    return
                 for k, v in list(o.items()):
                     if isinstance(v, str) and v in tbl:
                         o[k] = tbl[v]
