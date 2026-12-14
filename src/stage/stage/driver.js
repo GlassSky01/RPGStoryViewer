@@ -160,6 +160,7 @@
         playing: S.playing,
         // 这一句是不是「引擎走不到、按剧本静态摆出来」的
         static: S.staticLine !== null && S.staticLine !== undefined,
+        fallback: S.fallback,
       },
       '*'
     );
@@ -318,6 +319,11 @@
     }
     if (window.Game_Player) {
       Game_Player.prototype.moveByInput = function () {};
+      // 只在临时地图上隐藏玩家，不把隐藏标志带进原剧情的目标地图。
+      var playerTransparent = Game_Player.prototype.isTransparent;
+      Game_Player.prototype.isTransparent = function () {
+        return (window.$gameMap && $gameMap.mapId() === 0) || playerTransparent.call(this);
+      };
     }
 
     // MZ 的 SceneManager.updateScene 只在 `window.top.document.hasFocus()` 为真时才
@@ -503,7 +509,7 @@
   //   102 选项           按节点记录的分支自动选，交给 402 去跳其余分支
   //   230 等待 / 长等待   直接清零，淡入淡出这类短等待保留
   //   205/505 移动路线    每帧走一整格，让「往前走一步」一帧到位
-  //   201 场所移动        前缀期间吞掉，避免把场景换掉
+  //   201 场所移动        保留原生传送等待，地图就绪后继续
   function finishScroll() {
     var map = $gameMap;
     if (!map.isScrolling()) return;
@@ -568,10 +574,32 @@
     }
 
     // 101 可能吸收后面的 102。等原生指令和插件完成选项设置后再接管跳转。
+    // 按目标对白在当前解释器中的位置选路，同名选项也能区分。
+    function commonChoice(it, index) {
+      var target = S.want && S.want.key || S.enterKey;
+      if (!target) return 0;
+      var stop = Number(String(target).split('.')[depthOf(it)]);
+      var choice = 0, indent = it._list[index].indent;
+      for (var j = index + 1; j < stop && j < it._list.length; j++) {
+        var cmd = it._list[j];
+        if (cmd.indent !== indent) continue;
+        if (cmd.code === 404) return 0;
+        if (cmd.code === 402) choice = cmd.parameters[0];
+        if (cmd.code === 403) choice = -2;
+      }
+      return choice;
+    }
+
     function bindChoice(it) {
       if (!$gameMessage.isChoice()) return;
+      if (S.node.source.commonId && !S.ff) S.hadChoice = true;
       var cmd = it._list[it._index - 1];
       if (!cmd || cmd.code !== 102) return;
+      if (!cmd.stageChoice && S.node.source.commonId && S.ff && !S.step) {
+        it._branch[cmd.indent || 0] = commonChoice(it, it._index - 1);
+        hardClearMessage(true);
+        return;
+      }
       if (S.step || cmd.stageChoice) {
         S.ff = false;
         S.step = false;
@@ -585,6 +613,10 @@
         if (original) original.call(this, index);
         var selected = it._branch[indent];
         var target = node.source.choice.targets[selected == null ? index : selected];
+        if (target) {
+          S.liveChoice = { parent: node.id, target: target, state: snap() };
+          it._index = it._list.length;
+        }
         if (target) window.parent.postMessage({
           type: 'stage', kind: 'choice', node: node.id, target: target
         }, '*');
@@ -663,6 +695,29 @@
     }
 
     var origExec = Game_Interpreter.prototype.executeCommand;
+    function executeNode(it, cmd) {
+      if (!cmd || S.phase !== 'node' || !S.node.source.commonId || S.genMode) return origExec.call(it);
+      var index = it._index, code = cmd.code, params = cmd.parameters || [];
+      // 空地图只有玩家，没有原地图的事件。不要给不存在的角色安排异步动作。
+      var target = code === 203 || code === 205 || code === 212 || code === 213;
+      try {
+        if (!target || it.character(params[0])) return origExec.call(it);
+        trace('noCharacter:' + code + '@' + index);
+      } catch (err) {
+        captureErr('warn', 'common ' + code + '@' + index + ': ' + err);
+        // 脚本和插件可能依赖调用地图。只跳过失败的整条语句，保留后续对白。
+        if (!target && [122, 201, 204, 214, 285, 355, 356, 357].indexOf(code) < 0) {
+          fallbackCommon(code + '@' + index);
+          return false;
+        }
+        it._waitMode = '';
+        it._waitCount = 0;
+      }
+      it._index = index + 1;
+      var tail = { 355: 655, 357: 657, 205: 505 }[code];
+      while (tail && it._list[it._index] && it._list[it._index].code === tail) it._index++;
+      return true;
+    }
     Game_Interpreter.prototype.executeCommand = function () {
       // 117 调公共事件时，真正的指令跑在子解释器里；判定要顺着解释器栈找
       var inChain = false;
@@ -681,6 +736,16 @@
         // 生成：整页只是要「跑完得到出口状态」，对话不显示——直接跳过 101+401，
         // 省掉每个对话框开窗/关窗的时间（一页 87 句能省二十多秒）
         var cr = this._list[this._index];
+        // 生成分支入口时只固定通向该选择的外层判断，普通播放仍由引擎决定。
+        var guards = S.node.source.choice && S.node.source.choice.guards;
+        if (this === S.active && !S.genPre && cr && cr.code === 111 &&
+            guards && typeof guards[this._index] === 'boolean') {
+          this._indent = cr.indent || 0;
+          this._branch[this._indent] = guards[this._index];
+          if (!this._branch[this._indent]) this.skipBranch();
+          this._index++;
+          return true;
+        }
         if (!S.genPre && cr && cr.code === 101) {
           var kk = this._index + 1;
           while (kk < this._list.length && this._list[kk].code === 401) kk++;
@@ -730,13 +795,13 @@
           }
         }
         if (c0 && c0.code === 102 && S.ff && !S.step && !c0.stageChoice) {
-          this._branch[c0.indent || 0] = 0;
+          this._branch[c0.indent || 0] = S.node.source.commonId ? commonChoice(this, this._index) : 0;
           this._index++;
           return true;
         }
         if (c0 && c0.code === 102) {
           var before = this._index;
-          var result102 = origExec.call(this);
+          var result102 = executeNode(this, c0);
           if (before !== this._index) bindChoice(this);
           return result102;
         }
@@ -761,7 +826,8 @@
           // 每读到一句就在内存里留一份「这句还没显示」的世界，
           // 往回翻的时候直接摆回去，不用从页首重放
           if (!S.genMode) pushCheckpoint(this, dp0, ci0, key);
-          var r0 = origExec.call(this);
+          var r0 = executeNode(this, c0);
+          if (S.fallback) return false;
           // command101 在消息还没空出来时会「不推进下标」原地重试，
           // 只有下标真的变了才算这一句被执行过
           if (this._index !== ci0) {
@@ -770,7 +836,7 @@
           }
           return r0;
         }
-        return origExec.call(this);
+        return executeNode(this, c0);
       }
       if (this !== S.active) return origExec.call(this);
 
@@ -832,6 +898,10 @@
     var origWait = Game_Interpreter.prototype.updateWait;
     Game_Interpreter.prototype.updateWait = function () {
       if (this !== S.active && !inChain(this)) return origWait.call(this);
+      if (this._waitMode === 'transfer') {
+        if (!mapSceneReady($gameMap.mapId())) return true;
+        return origWait.call(this);
+      }
 
       // 移动路线：让它真走，但必须有预算。
       // advanceMoveRouteIndex 只在移动成功时推进，路线被墙挡住就永远走不完，
@@ -892,31 +962,6 @@
       };
     }
 
-    // 「事件指令里的 201 场所移动」不真换地图：
-    // 真换场景会把场景和事件解释器一起换掉，后面的对话再也不会执行，而且
-    // 生成 state 的时候本来就把 201 吞掉了——预览要是真换图，走的就不是同一条路。
-    // 同一张图内的传送就地挪一下（位置不丢），跨图的只记一笔 trace。
-    // 注意只能拦「正在跑的那个解释器发出的传送」：引擎自己启动时的
-    // setupNewGame() 也是走 reserveTransfer，拦掉就进不了图了。
-    if (window.Game_Player) {
-      var origRes = Game_Player.prototype.reserveTransfer;
-      Game_Player.prototype.reserveTransfer = function () {
-        var a = arguments;
-        var it = $gameMap && $gameMap._interpreter;
-        var driving = !!(S.active && it === S.active && S.active.isRunning && S.active.isRunning());
-        if (driving && S.phase !== 'idle') {
-          if (a[0] === $gameMap.mapId()) {
-            try {
-              if (a[3]) this.setDirection(a[3]);
-              this.locate(a[1], a[2]);
-            } catch (e) {}
-          }
-          trace('skipTransfer:' + a[0]);
-          return;
-        }
-        return origRes.apply(this, arguments);
-      };
-    }
   }
 
   // ---------------------------------------------------------------- 场景
@@ -1258,7 +1303,7 @@
                     trace('spot:' + spot[0] + ',' + spot[1]);
                   }
                 }
-                $gamePlayer.setTransparent(mapId === 0);
+                $gamePlayer.setTransparent(mapId === 0 && !!$dataSystem.optTransparent);
                 $gamePlayer.center($gamePlayer.x, $gamePlayer.y);
                 if ($gamePlayer.clearTransferInfo) $gamePlayer.clearTransferInfo();
               } catch (e) {}
@@ -1341,10 +1386,16 @@
     if (!page) return null;
     if (node.source.choice) {
       var choice = { code: 102, indent: 0, parameters: node.source.choice.params, stageChoice: true };
-      page = page.slice(0, -1).concat(choice, page[page.length - 1]);
+      var at = node.source.choice.at;
+      if (at == null) page = page.slice(0, -1).concat(choice, page[page.length - 1]);
+      else {
+        page = page.slice();
+        choice.indent = page[at].indent;
+        page[at] = choice;
+      }
     }
     var ceList = null;
-    if (!node.source.segment && page[0] && page[0].code === 117) {
+    if (!node.source.commonId && !node.source.segment && page[0] && page[0].code === 117) {
       var only = true;
       for (var i = 0; i < page.length; i++) {
         var c = page[i];
@@ -1416,6 +1467,7 @@
 
   // 一条对话真的被执行了：更新「现在停在哪一句」
   function afterLine(d, cmd, key) {
+    var previous = S.line;
     S.cur = { d: d, i: cmd, key: key };
     // 跳句时是照着「第几句」找过来的：到站的那一条就落在这句上。
     // 公共事件（117）里的对话，cmd 是它自己表里的下标，20 个分支可能都是 0，
@@ -1429,6 +1481,7 @@
     }
     S.staticLine = null;
     S.msgCount = S.line + 1;
+    if (S.previous && previous < S.line) S.previous[S.line] = previous;
     S.seen[S.line] = 1;
     notify('line');
     if (S.waiting) {
@@ -1540,6 +1593,14 @@
 
     // 1) 精确命中（前后都算）
     if (restoreCheckpoint(i)) return true;
+
+    // 另一个选项内部的检查点已经越过了选择指令，不能从那里进入目标分支。
+    if (S.node.source.commonId) {
+      var path = (S.lines[i].blocks || []).filter(function (b) { return b.label.indexOf('选项：') === 0; });
+      if (path.length && !path.every(function (b) {
+        return (S.lines[S.line] && S.lines[S.line].blocks || []).some(function (a) { return a.id === b.id; });
+      })) return false;
+    }
 
     // 2) 前面读过、这一段有缓存：从最靠后的那份起跑，已读过的部分不重播
     var cp = latestBefore(i, S.line);
@@ -1711,6 +1772,11 @@
         try {
           it.setup(list, (node.source || {}).event || 0);
         } catch (e) {
+          if (node.source.commonId) {
+            captureErr('warn', 'common setup: ' + e);
+            fallbackCommon('setup');
+            return;
+          }
           S.error = 'interp: ' + e.message;
           notify('error');
           return;
@@ -1725,7 +1791,7 @@
           try {
             for (var k = 0; k < 60; k++) {
               var txt = window.$gameMessage && $gameMessage._texts;
-              if (txt && txt.length) break;
+              if ((txt && txt.length) || $gameMessage.isChoice() || $gamePlayer.isTransferring()) break;
               if (!it.isRunning()) break;
               it.update();
             }
@@ -1874,6 +1940,11 @@
       try {
         it.setup(list, (S.node.source || {}).event || 0);
       } catch (e) {
+        if (S.node.source.commonId) {
+          captureErr('warn', 'common restore: ' + e);
+          fallbackCommon('restore');
+          return;
+        }
         S.error = 'interp: ' + e.message;
         notify('error');
         return;
@@ -1946,13 +2017,30 @@
           notify('miss');
           return;
         }
+        // 空地图缺少调用方设置的开关时，可能连一句对白都进不去。
+        // 仅对无手动覆盖、也尚未做选择的入口按首句条件重试一次。
+        if (S.node.source.commonId && !S.hadChoice && !S.cur && !S.retried &&
+            S.lines.length && !Object.keys(S.previewRules || {}).length) {
+          var rules = {};
+          (S.lines[0].blocks || []).forEach(function (b) { Object.assign(rules, b.tests); });
+          if (Object.keys(rules).length) {
+            S.retried = true;
+            Object.assign(S.previewRules, rules);
+            trace('retryFirstLine');
+            notify('retryFirstLine');
+            playFromSnapshot(S.node, 0);
+            return;
+          }
+        }
         // 整页跑完：留一份「结束」缓存（对应界面最后一句下面的占位块），
         // 之后点占位块/来回跳都直接读它，不再从头快进
         pushEndCheckpoint();
         // 这遍里一句都没出现过的句子 = 引擎在当前状态下走不到的（别的分支/别的选项）。
         // 记下来，后面点「下一句」「跳句」直接静态摆，不用每次都从头快进再 miss 一次。
         var ran = S.seen || {};
-        for (var li = 0; li < S.lines.length; li++) if (!ran[li]) S.dead[li] = 1;
+        if (!S.node.source.commonId) {
+          for (var li = 0; li < S.lines.length; li++) if (!ran[li]) S.dead[li] = 1;
+        }
         // 页跑完了，但静态表里后面还有句子（都在别的分支里）：直接接着往下摆一句，
         // 别先弹「本节点结束」再让用户点第二次——那样看起来就是「节点走不到头」。
         if (!S.previewRules && S.line < S.lines.length - 1 && S.endedAt !== S.line) {
@@ -2024,8 +2112,96 @@
     }, 400);
   }
 
-  // 退化模式：逐句摆状态（内容来自内联的公共事件，拿不到指令下标）
+  function fallbackCommon(reason) {
+    var node = S.node;
+    if (!node || !node.source.commonId || S.mode !== 'event') return;
+    var target = S.wantLine != null ? S.wantLine : S.line;
+    clearInterval(S.endTimer);
+    S.active = null;
+    S.waiting = false;
+    S.mode = 'state';
+    S.fallback = reason;
+    S.previewRules = null;
+    S.enterKey = null;
+    if (node.source.staticSteps) S.route = staticRoute(node.source.staticSteps);
+    trace('fallbackCommon:' + reason);
+    $gameScreen.clear();
+    applyState(target);
+    notify('ready', S.line);
+  }
+
+  // 倒序连接每个分支的出口与公共后续。空分支、嵌套选项也共用这个出口。
+  function staticRoute(steps) {
+    var forward = [], back = [];
+    function link(list, exit, before) {
+      var previous = list.map(function (item) {
+        var prior = before;
+        if (typeof item === 'number') {
+          back[item] = prior;
+          before = item;
+        }
+        return prior;
+      });
+      var dest = exit;
+      for (var i = list.length - 1; i >= 0; i--) {
+        var item = list[i];
+        if (typeof item === 'number') {
+          forward[item] = dest;
+          dest = item;
+        } else {
+          var prompt = { params: item.params, targets: {}, exit: dest };
+          for (var key in item.branches) {
+            prompt.targets[key] = link(item.branches[key], dest, previous[i]);
+          }
+          dest = prompt;
+        }
+      }
+      return dest;
+    }
+    return { first: link(steps, null, -1), forward: forward, back: back };
+  }
+
+  function staticStep(step) {
+    var route = S.route;
+    if (step == null) {
+      S.done = true;
+      if (S.playing) play(false);
+      notify('end', S.lines.length);
+    } else if (typeof step === 'number') {
+      route.back[step] = S.line;
+      applyState(step);
+    } else {
+      if (S.playing) play(false);
+      stopReplay();
+      hardClearMessage(true);
+      route.prompt = step;
+      // 选项插件会向后扫描 404，并将可见选项映射回原编号。
+      var it = new Game_Interpreter();
+      it.setup([{ code: 102, indent: 0, parameters: step.params },
+                { code: 404, indent: 0, parameters: [] },
+                { code: 0, indent: 0, parameters: [] }], 0);
+      it._indent = 0;
+      it.setupChoices(step.params);
+      var original = $gameMessage._choiceCallback;
+      if (!$gameMessage.isChoice()) {
+        route.prompt = null;
+        return staticStep(step.exit);
+      }
+      $gameMessage.setChoiceCallback(function (index) {
+        if (original) original.call($gameMessage, index);
+        if (it._branch[0] != null) index = it._branch[0];
+        // 原生窗口在回调返回后才清消息，等它关完再排下一句。
+        setTimeout(function () {
+          if (S.route !== route || route.prompt !== step || S.loading) return;
+          route.prompt = null;
+          staticStep(index in step.targets ? step.targets[index] : step.exit);
+        }, 0);
+      });
+    }
+  }
+
   function applyState(lineIdx) {
+    if (S.route) S.route.prompt = null;
     var i = Math.max(0, Math.min(S.lines.length - 1, lineIdx));
     // 上一条消息还开着的话，command101 会一直 isBusy() 卡在下标 0
     stopReplay();
@@ -2131,6 +2307,10 @@
       S.ff = true;
       return;
     }
+    if (S.route) {
+      if (!S.done && !S.route.prompt) staticStep(S.route.forward[S.line]);
+      return;
+    }
     if (S.line >= S.lines.length - 1) {
       notify('end');
       return;
@@ -2139,7 +2319,21 @@
   }
 
   function prev() {
-    if (S.paused || S.line <= 0) return;
+    if (S.paused) return;
+    if (S.route) {
+      var prior = S.route.prompt || S.done ? S.line : S.route.back[S.line];
+      if (prior === -1 && typeof S.route.first !== 'number') {
+        S.line = -1;
+        S.done = false;
+        staticStep(S.route.first);
+      } else if (prior >= 0) jump(prior);
+      return;
+    }
+    if (S.line <= 0) return;
+    if (S.mode === 'event' && S.previous && S.previous[S.line] != null) {
+      jump(S.previous[S.line]);
+      return;
+    }
     var target = S.line - 1;
     if (S.previewRules) {
       while (target >= 0 && !S.seen[target]) target--;
@@ -2226,7 +2420,7 @@
       S.timer = setInterval(function () {
         if (S.paused || previewNow() < nextAt) return;
         nextAt = previewNow() + 2200;
-        if (!S.node || S.line >= S.lines.length - 1) {
+        if (!S.node || (!S.route && S.line >= S.lines.length - 1)) {
           play(false);
           return;
         }
@@ -2283,6 +2477,11 @@
         if (tok !== S.tok) return;
         S.node = node;
         S.lines = node.lines || [];
+        S.route = null;
+        S.fallback = null;
+        S.hadChoice = false;
+        S.retried = false;
+        S.previous = node.source.commonId ? {} : null;
         S.error = null;
         S.done = false;
         S.seq = (S.seq || 0) + 1;
@@ -2310,6 +2509,9 @@
         S.active = null;
         var src = node.source || {};
 
+        if (S.liveChoice && S.liveChoice.parent === src.choiceParent && S.liveChoice.target === node.id) {
+          node.state = S.liveChoice.state;
+        } else S.liveChoice = null;
         if (src.choiceParent && !node.state) {
           S.error = '选项前的场景尚未生成，请先生成父节点';
           notify('error');
@@ -2330,13 +2532,24 @@
           // 进图期间点过的句子：直接从这里开始，别再播第一句再跳
           var line0 = S.pendingJump;
           S.pendingJump = null;
-          replay(line0 === null || line0 === undefined ? 0 : line0);
+          if (S.route && line0 == null) {
+            S.line = -1;
+            staticStep(S.route.first);
+          } else replay(line0 == null ? 0 : line0);
           if (autoplay) play(true);
           endGo();
         };
         // 不管有没有快照，都先规规矩矩把地图进对——冷启动时地图还是 0，
         // 直接摆快照会和启动流程自己那次进图打架，最后停在起始地图上。
-        if (src.map) {
+        if (src.choiceParent && node.state) {
+          if (src.commonId) S.previewRules = S.previewRules || {};
+          if (mapSceneReady(node.state.m)) start();
+          else enterMap(node.state.m, 0, node.state.p[0], node.state.p[1], [], start, tok, function (why) {
+            S.error = 'enter-' + why;
+            notify('error');
+            endGo();
+          });
+        } else if (src.map) {
           enterMap(src.map, src.event, src.px, src.py, src.needs, start, tok, function (why) {
             S.loading = false;
             S.error = 'enter-' + why;
@@ -2348,14 +2561,12 @@
           enterMap(0, 0, 0, 0, [], function () {
             $gameScreen.clear();
             node.state = snap();
-            // 没有调用地图时仅重放解析出的逐句图片和对白，不执行原事件。
-            if (src.needsMap) {
-              S.mode = 'state';
-              S.previewRules = null;
-              S.enterKey = null;
-            }
+            // 独立事件没有调用者。避免上一节点的变量、开关和道具串进来。
+            if (S.initialWorld) Object.assign(node.state, S.initialWorld);
+            // 地图依赖只是提示。先在临时地图上跑原事件，保留条件、变量和选择。
+            S.mode = 'event';
+            S.previewRules = S.previewRules || {};
             start();
-            if (src.needsMap && tok === S.tok) notify('ready', S.line);
           }, tok, function (why) {
             S.loading = false;
             S.error = 'enter-' + why;
@@ -2680,13 +2891,19 @@
           if (tok !== S.tok) return cb('stale');
           if (prepErr) return finish(String(prepErr), null);
           var src = node.source || {};
-          if (!src.map) return cb('no-map');
+          if (!src.map && !src.commonId) return cb('no-map');
           S.genMode = true;
           S.genCb = null;          // 整页跑法自己收尾，不走到站钩子
           stopReplay();
           S.active = null;
           // 同一事件的后续段保留选择前的地图、角色位置、开关和图片。
           if (src.choiceParent) return beginUnitRun();
+          if (src.commonId) {
+            return enterMap(0, 0, 0, 0, [], function () {
+              $gameScreen.clear();
+              beginUnitRun();
+            }, tok, function (why) { finish('enter-' + why, null); });
+          }
           var arrive = function (syntheticTransfer) {
             if (tok !== S.tok) return;
             (src.needs || []).forEach(function (id) {
@@ -2814,6 +3031,10 @@
           if (tok !== S.tok) return;
           if (unitDone) return;
           var it = S.active;
+          if (!mapSceneReady($gameMap.mapId())) {
+            if (Date.now() - started > 90000) return finishUnit('transfer-timeout');
+            return setTimeout(waitUnit, 50);
+          }
           if (it && !chainRunning(it)) return finishUnit('end');
           var idx = '';
           for (var child = it; child; child = child._childInterpreter) {
@@ -3064,6 +3285,10 @@
         // 上一轮如果撞在半成品状态上报过 setup 错，这里已经补上对象了，别再挂着
         if (S.error && /^setup:/.test(String(S.error))) S.error = null;
         trace('newGame');
+        try {
+          var initial = snap();
+          S.initialWorld = { sw: initial.sw, va: initial.va, ss: initial.ss, pt: initial.pt, tm: initial.tm };
+        } catch (err) { trace('initialWorld:' + err); }
         notify('booted');
         var q = /[?&]node=([^&]+)/.exec(location.search);
         if (q) {

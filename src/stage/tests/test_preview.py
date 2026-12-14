@@ -8,6 +8,30 @@ from stage import graph, server
 
 
 class CommonEventTests(unittest.TestCase):
+    def test_static_nested_choices_keep_indices_cancel_and_empty_branch(self):
+        interp = graph.Interpreter(graph.GameData(Path("."), Path("."), Path(".")))
+        def cmd(code, indent, *params):
+            return {"code": code, "indent": indent, "parameters": list(params)}
+
+        rows = [
+            cmd(101, 0), cmd(401, 0, "before"),
+            cmd(102, 0, ["same", "same"], -2, 1, 0, 2),
+            cmd(402, 0, 0), cmd(101, 1), cmd(401, 1, "first"),
+            cmd(102, 1, ["ok"], -1), cmd(402, 1, 0),
+            cmd(101, 2), cmd(401, 2, "nested"), cmd(404, 1),
+            cmd(402, 0, 1), cmd(403, 0),
+            cmd(101, 1), cmd(401, 1, "cancel"), cmd(404, 0),
+            cmd(101, 0), cmd(401, 0, "after"),
+        ]
+        interp.run(rows, {"commonId": 45, "needsMap": True})
+        self.assertEqual(interp.steps, [0, {
+            "params": [["same", "same"], -2, 1, 0, 2],
+            "branches": {"0": [1, {"params": [["ok"], -1], "branches": {"0": [2]}}],
+                         "1": [], "-2": [3]},
+        }, 4])
+        interp.run(rows, {"commonId": 45, "needsMap": False})
+        self.assertIsNone(interp.steps)
+
     def test_picture_move_uses_mv_mz_parameter_positions(self):
         game = graph.GameData(Path("."), Path("."), Path("."))
         interp = graph.Interpreter(game)

@@ -126,6 +126,10 @@ class ChoiceTests(unittest.TestCase):
                 saved = server.read_conditions(game)
                 self.assertEqual(saved["first"]["1"], {"enabled": False, "index": 2})
                 self.assertTrue(saved["second"]["1"]["enabled"])
+                self.assertTrue(server.save_condition(dict(record, reset=True)))
+                saved = server.read_conditions(game)
+                self.assertNotIn("1", saved["first"])
+                self.assertTrue(saved["second"]["1"]["enabled"])
 
     def test_only_ignore_initial_player_facing(self):
         def route(target, *codes):
@@ -211,3 +215,24 @@ class ChoiceTests(unittest.TestCase):
     def test_conditional_choice_is_not_unconditional(self):
         commands = [cmd(111), cmd(102, 1, ["x"]), cmd(402, 1, 0), cmd(404, 1), cmd(412)]
         self.assertEqual(graph._choice_parts(commands), (commands, []))
+
+    def test_common_event_choice_tree_keeps_condition_and_join(self):
+        self.graph.nodes[0].source = {"map": 0, "commonId": 45, "hasChoices": True}
+        nodes = self.expand([
+            *say("start"), cmd(102, 0, ["a", "b"]), cmd(402, 0, 0),
+            cmd(111, 1, 0, 3, 0), *say("on", 2),
+            cmd(102, 2, ["nested"]), cmd(402, 2, 0), *say("yes", 3),
+            cmd(0, 3), cmd(404, 2), *say("after", 2), cmd(0, 2),
+            cmd(411, 1), *say("off", 2), cmd(0, 2), cmd(412, 1),
+            cmd(0, 1), cmd(402, 0, 1), *say("b", 1), cmd(0, 1),
+            cmd(404), *say("tail"), cmd(0)])
+        self.assertEqual(nodes["root"].text, "start")
+        parent = nodes["root-c1"].source
+        self.assertEqual(parent["choice"]["guards"], {"0": True})
+        self.assertEqual(parent["segment"][parent["choice"]["at"]]["code"], 115)
+        self.assertIn("off", nodes["root-c1"].text)
+        self.assertEqual(nodes["root-c1-c1"].text, "yes\nafter\ntail")
+        self.assertEqual(nodes["root-c2"].text, "b\ntail")
+        data = {"nodes": [n.to_dict() for n in nodes.values()], "edges": self.graph.edges}
+        self.assertEqual(server.node_parents(data)["root-c1-c1"], "root-c1")
+        self.assertEqual(set(server.node_order(data)), set(nodes))

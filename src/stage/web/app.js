@@ -1112,7 +1112,6 @@
     $('#psub').textContent = n.id + ' · ' +
       (s.map ? '地图 ' + s.map + (s.mapName ? ' ' + s.mapName : '') + ' · 事件 ' + s.event +
         ' (' + (s.evx | 0) + ',' + (s.evy | 0) + ') · 第 ' + ((s.page | 0) + 1) + ' 页' : '公共事件') +
-      (s.commonId && s.needsMap ? ' · 静态预览（仅对白和图片）' : '') +
       ' · ' + n.lines.length + ' 句' + (n.ce && n.ce.length ? ' · 调用 ' + n.ce.join('、') : '') +
       (group ? ' · 同一场景 ' + group.ids.length + ' 处' : '');
 
@@ -1144,18 +1143,24 @@
       if (selected) Object.assign(rules, selected.tests);
     }
 
-    function save(item, index, enabled) {
+    function save(item, index, enabled, auto) {
+      item.auto = !!auto;
       item.enabled = enabled;
       item.index = index;
       item.refresh();
       // 仅更新尚未执行的判断，不重启解释器或跳转对白。
       if (activeRules) {
-        assignRules(activeRules, item, enabled && item.rows[index].block);
+        if (auto) {
+          item.rows.forEach(function (row) {
+            Object.keys(row.block.tests).forEach(function (key) { delete activeRules[key]; });
+          });
+        } else assignRules(activeRules, item, enabled && item.rows[index].block);
         rulesChanged = true;
       }
-      saved[item.id] = { index: index, enabled: enabled };
+      if (auto) delete saved[item.id];
+      else saved[item.id] = { index: index, enabled: enabled };
       var body = JSON.stringify({ gameId: state.gameId, node: n.id, key: String(item.id),
-        index: index, enabled: enabled });
+        index: index, enabled: enabled, reset: !!auto });
       conditionWrites = conditionWrites.then(function () {
         return fetch('/api/condition', { method: 'POST', body: body, keepalive: true })
           .then(function (response) { return response.json(); })
@@ -1169,7 +1174,7 @@
       if (!groups.size) return;
       var rules = {};
       groups.forEach(function (g) {
-        assignRules(rules, g, g.enabled && g.rows[g.index].block);
+        if (!g.auto) assignRules(rules, g, g.enabled && g.rows[g.index].block);
       });
       if (line != null) {
         for (var block of n.lines[line].blocks) {
@@ -1196,6 +1201,7 @@
       var title = item.title, rows = item.rows, count = rows.length;
       item.id = id;
       var pref = saved[id] || {};
+      item.auto = n.source.commonId && n.source.needsMap && !saved[id];
       var required = rows.some(function (r) { return r.block.required; });
       item.enabled = required || pref.enabled !== false;
       item.index = Number.isInteger(pref.index) && pref.index >= 0 && pref.index < count ? pref.index : 0;
@@ -1205,6 +1211,13 @@
       tools.innerHTML = '<button type="button">进入</button><button type="button">切换</button><button type="button">关闭</button><span></span>';
       title.appendChild(tools);
       var start = tools.children[0], cycle = tools.children[1], toggle = tools.children[2], counter = tools.children[3];
+      if (n.source.commonId && n.source.needsMap) {
+        var reset = document.createElement('button');
+        reset.type = 'button';
+        reset.textContent = '恢复自动';
+        reset.onclick = function () { save(item, item.index, true, true); };
+        tools.appendChild(reset);
+      }
       start.onclick = function () { enter(rows[item.index]); };
       toggle.disabled = required;
       if (toggle.disabled) toggle.title = '必须有一个条件生效';
@@ -1252,12 +1265,13 @@
         };
       });
       item.refresh = function () {
+        if (reset) reset.hidden = item.auto;
         title.classList.toggle('condition-off', !item.enabled);
-        counter.textContent = (item.index + 1) + '/' + count;
+        counter.textContent = item.auto ? '引擎判断' : (item.index + 1) + '/' + count;
         start.disabled = !item.enabled;
         toggle.textContent = item.enabled ? '关闭' : '启用';
         rows.forEach(function (r, i) {
-          r.radio.checked = i === item.index;
+          r.radio.checked = !item.auto && i === item.index;
           r.element.inert = !item.enabled;
           r.element.classList.toggle('condition-off', !item.enabled);
         });
@@ -1476,12 +1490,17 @@
       return;
     }
     if (d.kind === 'ready') {
+      if (d.fallback) toast('公共事件指令 ' + d.fallback + ' 执行失败，已切换为静态预览');
       $('#pl').style.display = 'none';
       // 报 ready 的时候引擎已经停在某一句话上了，别把高亮打回第 0 行
       highlight(typeof d.line === 'number' ? d.line : 0);
       if (d.missingPictures && d.missingPictures.length) {
         toast('缺少图片：' + d.missingPictures.join('、'));
       }
+      return;
+    }
+    if (d.kind === 'retryFirstLine') {
+      toast('当前条件下没有对白，已按首句条件重新预览');
       return;
     }
     if (d.kind === 'miss') {

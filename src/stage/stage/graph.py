@@ -1126,7 +1126,7 @@ def _common_preview(game: GameData, ce_id: int) -> dict:
 
 
 def refresh_common_previews(www, payload: dict) -> None:
-    """从 v21 缓存升级时只需重新判断公共事件，节点和指令段都没变。"""
+    """升级旧缓存的公共事件，保留节点和布局。"""
     nodes = [n for n in payload["nodes"] if (n.get("source") or {}).get("commonId")]
     if not nodes:
         return
@@ -1142,6 +1142,8 @@ def refresh_common_previews(www, payload: dict) -> None:
         if node.get("lines"):
             # 旧版 232 的透明度被当作混合模式，静态预览前重算逐句图片。
             lines = interp.run(game.common_events[src["commonId"]]["list"], src)
+            if interp.steps and any(isinstance(step, dict) for step in interp.steps):
+                src["staticSteps"] = interp.steps
             if len(lines) != len(node["lines"]):
                 raise ValueError("公共事件对白已变化")
             for cached, line in zip(node["lines"], lines):
@@ -1408,6 +1410,54 @@ def _choice_parts(commands):
     return commands, []
 
 
+def _choice_segment(commands):
+    """条件内的选择保留原判断，只有走到标记才停下并弹窗。"""
+    prefix, options = _choice_parts(commands)
+    if options:
+        return prefix, options, {"params": commands[len(prefix)]["parameters"]}
+    stack = {}
+    for start, cmd in enumerate(commands):
+        depth = cmd.get("indent", 0)
+        code = cmd["code"]
+        if code == 111:
+            stack[depth] = (start, True)
+        elif code == 411 and depth in stack:
+            stack[depth] = (stack[depth][0], False)
+        elif code == 412:
+            stack.pop(depth, None)
+        if code != 102 or not depth or any(d not in stack for d in range(depth)):
+            continue
+        end = next((j for j in range(start + 1, len(commands))
+                    if commands[j]["code"] == 404 and commands[j].get("indent", 0) == depth), None)
+        if end is None:
+            continue
+        block = [dict(c, indent=c.get("indent", 0) - depth) for c in commands[start:end + 1]]
+        _, branches = _choice_parts(block)
+        if not branches:
+            continue
+        # 选择后只继承当前条件臂的剩余指令和逐层汇合段，跳过同级 else。
+        tail = []
+        level = depth
+        skipping = False
+        for row in commands[end + 1:]:
+            indent = row.get("indent", 0)
+            if level and indent == level - 1 and row["code"] == 411:
+                skipping = True
+            elif level and indent == level - 1 and row["code"] == 412:
+                level -= 1
+                skipping = False
+            elif not skipping and (not level or row["code"] or indent > level):
+                tail.append(dict(row, indent=max(0, indent - level)))
+        if level:
+            continue
+        marker = {"code": 115, "indent": depth, "parameters": []}
+        segment = commands[:start] + [marker] + commands[end + 1:]
+        guards = {str(stack[d][0]): stack[d][1] for d in range(depth)}
+        return segment, [(i, label, body + tail) for i, label, body in branches], {
+            "params": cmd["parameters"], "at": start, "guards": guards}
+    return commands, [], None
+
+
 def _expand_choices(graph, pages):
     """每条路径保留自己的汇合段，避免用兄弟分支的出口作为入口。"""
     exits = {}
@@ -1421,7 +1471,7 @@ def _expand_choices(graph, pages):
         for node, commands, inherited, pictures in queue:
             if node.branch:
                 commands = _choice_commands(graph.game, commands)
-            prefix, options = _choice_parts(commands)
+            prefix, options, choice = _choice_segment(commands)
             if len(queue) + len(options) > 256:
                 graph.game.warnings.append(f"{node.id} 选项路径过多，剩余部分保留原事件")
                 prefix, options = commands, []
@@ -1429,6 +1479,9 @@ def _expand_choices(graph, pages):
             if not segment or segment[-1]["code"] != 0 or segment[-1].get("indent"):
                 segment.append({"code": 0, "indent": 0, "parameters": []})
             node.lines = interp.run(segment, node.source, initial_pics=pictures)
+            node.source.pop("staticSteps", None)
+            if interp.steps and any(isinstance(step, dict) for step in interp.steps):
+                node.source["staticSteps"] = interp.steps
             switches = inherited | set(interp.switch_writes)
             node.source["segment"] = segment
             node.source["turns_on"] = sorted(switches)
@@ -1441,7 +1494,7 @@ def _expand_choices(graph, pages):
                 leaves.append(node)
                 continue
             # 生成只执行 segment，预览额外使用原生 102 的窗口参数。
-            choice = {"params": commands[len(prefix)]["parameters"], "targets": {}}
+            choice["targets"] = {}
             for i, (idx, label, rest) in enumerate(options, 1):
                 source = dict(root.source, replayParent=node.id, choiceParent=node.id)
                 source.pop("segment", None)
@@ -1483,6 +1536,8 @@ def build(game_root: str) -> Graph:
         unit_key = _unit_key(ctx, idx)
         needs = _required_switches(ctx.get("conditions") or {})
         lines = interp.run(cmds, ctx)
+        if interp.steps and any(isinstance(step, dict) for step in interp.steps):
+            ctx["staticSteps"] = interp.steps
         on = set(interp.switch_writes)  # 含被内联的公共事件里写的开关
         ctx["needs"] = sorted(needs)
         ctx["turns_on"] = sorted(on)
@@ -1495,9 +1550,9 @@ def build(game_root: str) -> Graph:
                 face = _face_hint(game, ctx, cmds)
                 if face:
                     made[0].source["face"] = face
-            if ctx.get("map"):
+            if ctx.get("map") or ctx.get("commonId"):
                 commands = _choice_commands(game, cmds)
-                if _choice_parts(commands)[1]:
+                if _choice_segment(commands)[1]:
                     pages[unit_key] = commands
                     made[0].source["hasChoices"] = True
             graph.nodes.extend(made)

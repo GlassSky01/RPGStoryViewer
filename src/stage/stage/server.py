@@ -45,7 +45,9 @@ BUNDLE_FORMAT = "rpgcg-stage-bundle"
 # bundle 20 = 选项树按对应分支合并显示
 # bundle 21 = 分支树比较忽略开场主角定向
 # bundle 22 = 区分图片脚本和需要地图环境的独立公共事件
-BUNDLE_VERSION = 22
+# bundle 23 = 静态公共事件保留选项树
+# bundle 24 = 独立公共事件和条件内选项拆分为分支节点
+BUNDLE_VERSION = 24
 # state 6 = in 改成「父节点出口的原样继承」（不再每次重新进图）+ 落点按节点算，
 #           旧 in 里玩家全站在地图入口，不能再信
 # state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了
@@ -55,7 +57,8 @@ BUNDLE_VERSION = 22
 # state 14 = 重跑改为站在事件格上的踩点及其后续节点
 # state 15 = 分支共用选择前的出口，重新计算下游继承链
 # state 16 = 重跑可能在循环或公共事件中途截断的出口及其下游
-STATE_VERSION = 16
+# 17 = 按实际传送后的地图保存出口
+STATE_VERSION = 17
 GAME_PICKER_LOCK = threading.Lock()
 
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -520,15 +523,14 @@ def _playable(n: dict) -> bool:
 
 
 def _generatable(n: dict) -> bool:
-    return _playable(n) and bool((n.get("source") or {}).get("map"))
+    src = n.get("source") or {}
+    return _playable(n) and bool(src.get("map") or (src.get("commonId") and src.get("hasChoices")))
 
 
 def node_order(graph: dict, parents: dict | None = None) -> list:
     """按深度排序：父节点一定排在子节点前面。
 
-    只算「有地图」的节点：纯公共事件节点（`ceXXX`，map=0）没有地图可进，
-    生成状态必然 `no-map`，把它们一直算进 pending 会让「生成」永远跑不完。
-    （MZ 那部游戏有 20 个这种节点。）
+    独立公共事件的选项树在临时地图生成，其他独立事件直接预览。
     """
     nodes = [
         n
@@ -555,7 +557,7 @@ def node_parents(graph: dict) -> dict:
     这样状态继承和画图用的是同一条父链。"""
     nodes = graph.get("nodes") or []
     depth = {n["id"]: (n.get("pos") or {}).get("depth", 0) for n in nodes}
-    # 独立公共事件没有地图，不进入生成队列，也就不能提供父级出口快照。
+    # 只有参与生成的节点能提供父级出口快照。
     unavailable = {n["id"] for n in nodes if not _generatable(n)}
     tree: dict = {}
     other: dict = {}
@@ -702,7 +704,10 @@ def save_condition(body: dict) -> bool:
         if not isinstance(key, str) or not key.isdecimal() or index < 0:
             return False
         data = read_conditions(game)
-        data.setdefault(node["id"], {})[key] = {"enabled": enabled, "index": index}
+        if body.get("reset") is True:
+            data.get(node["id"], {}).pop(key, None)
+        else:
+            data.setdefault(node["id"], {})[key] = {"enabled": enabled, "index": index}
         path = stage_dir(game["www"]) / "conditions.json"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -834,12 +839,9 @@ def open_game(raw: str) -> dict:
             # 版本也必须一致：改过构图/分层后，旧缓存里的坐标就是错的
             if (
                 doc.get("format") == BUNDLE_FORMAT
-                and doc.get("version") in (21, BUNDLE_VERSION)
+                and doc.get("version") == BUNDLE_VERSION
                 and doc.get("gameId") == gid
             ):
-                if doc["version"] == 21:
-                    from .graph import refresh_common_previews
-                    refresh_common_previews(www, doc["graph"])
                 graph_payload = doc.get("graph") or {}
                 source = "stage"
                 title = doc.get("title") or title
@@ -848,6 +850,8 @@ def open_game(raw: str) -> dict:
 
     env = {}
     if graph_payload is None:
+        # 重建时及时释放旧图，避免两份大型指令树同时驻留。
+        doc = None
         try:
             g, graph_payload, env = build_graph(root)
         except Exception as exc:  # noqa: BLE001

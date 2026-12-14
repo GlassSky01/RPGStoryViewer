@@ -51,6 +51,7 @@ class Interpreter:
     def run(self, cmds: list[dict], ctx: dict, *, initial_pics=None) -> list[Line]:
         """跑一个「执行单元」（一页事件 / 一个公共事件），返回对话行。"""
         self.lines = []
+        self.steps = [] if ctx.get("needsMap") and ctx.get("commonId") else None
         self.pics = {k: pic.clone() for k, pic in (initial_pics or {}).items()}
         self.pending_comments = []
         self.pending_balloons = []
@@ -93,6 +94,8 @@ class Interpreter:
         self.pending_balloons = []
         self.pending_se = []
         self.pending_break = False
+        if self.steps is not None:
+            self.steps.append(len(self.lines))
         self.lines.append(line)
         self.cur = line
         return line
@@ -626,10 +629,16 @@ class Interpreter:
             return end + 1
 
         structure = self.block_id + 1
+        # 静态回放保留完整选择树，包括没有对白的分支。数字叶子是对白下标。
+        parent = self.steps
+        if parent is not None:
+            choice = {"params": [texts, *choices[1:]], "branches": {}}
+            parent.append(choice)
         for k, j in enumerate(idxs):
             stop = idxs[k + 1] if k + 1 < len(idxs) else end
             code = int(cmds[j].get("code", 0))
             if code == op.WHEN_CANCEL:
+                ci = -2
                 label = "选项：取消"
             else:
                 try:
@@ -637,7 +646,10 @@ class Interpreter:
                 except (IndexError, TypeError, ValueError):
                     ci = k
                 label = f"选项：{texts[ci] if 0 <= ci < len(texts) else f'#{ci}'}"
+            if parent is not None:
+                self.steps = choice["branches"][str(ci)] = []
             self._walk_branch(label, cmds[j + 1 : stop], depth, base + j + 1, structure)
+            self.steps = parent
         return end + 1
 
 
