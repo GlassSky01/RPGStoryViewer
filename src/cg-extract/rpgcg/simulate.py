@@ -20,6 +20,13 @@ from .model import BranchBlock, GameData, Line, Picture
 
 MAX_INLINE_DEPTH = 6
 
+# 无对白公共事件的条件分支都会被静态遍历。只重放会影响后续对白的操作，
+# 不能缓存最终图片，因为每个调用点的初始槽位不同。
+_EFFECT_CODES = op.BREAKING | {
+    op.COMMENT, op.COMMENT_CONT, op.SHOW_PICTURE, op.MOVE_PICTURE, op.ERASE_PICTURE,
+    op.ROTATE_PICTURE, op.TINT_PICTURE, op.SHOW_BALLOON_ICON, op.PLAY_SE, 121,
+}
+
 
 class Interpreter:
     def __init__(self, game: GameData, warnings: Optional[list[str]] = None):
@@ -29,6 +36,8 @@ class Interpreter:
         self.pic_file_ok: dict[str, bool] = {}
         self.unresolved: set[str] = set()
         self.ignored_codes: Counter = Counter()
+        self._scanned_scripts: set[str] = set()
+        self._common_effects = {}
 
         self.lines: list[Line] = []
         self.pics: dict[int, Picture] = {}
@@ -64,6 +73,8 @@ class Interpreter:
         self.ctx = ctx
         self.ce_names = []
         self.ce_stack = []
+        self._effects = []
+        self._dialogue_seen = 0
         self.cur = None
         self.switch_writes = set()
         self.transfer = None
@@ -116,6 +127,10 @@ class Interpreter:
             code = int(cmd.get("code", 0))
             params = cmd.get("parameters") or []
             indent = int(cmd.get("indent") or 0)
+            if self.ce_stack and code in _EFFECT_CODES:
+                self._effects.append(cmd)
+            if code in (op.SHOW_TEXT, op.SHOW_TEXT_LINE, op.SHOW_CHOICES):
+                self._dialogue_seen += 1
 
             # ---- 文本 ----------------------------------------------------
             if code == op.SHOW_TEXT:
@@ -475,8 +490,10 @@ class Interpreter:
         if not params:
             return
         text = str(params[0]) if params else ""
-        if not text:
+        if not text or text in self._scanned_scripts:
             return
+        # 图片引用是当前解释器的累计集合，同一行脚本只需扫一次资源表。
+        self._scanned_scripts.add(text)
         # 只在脚本里出现已知图片名时才认，尽量不误报
         for name in self._picture_names_cache():
             if name and name in text:
@@ -508,15 +525,39 @@ class Interpreter:
         if not ce:
             self.warnings.append(f"调用了不存在的公共事件 CE{ce_id}")
             return
+        # 嵌套深度和调用链决定递归截断位置。含对白或选择的调用仍须逐次构建路径。
+        key = (ce_id, depth, tuple(self.ce_stack))
+        cached = self._common_effects.get(key)
+        if cached is not None:
+            effects, blocks, ignored, warnings = cached
+            self.block_id += blocks
+            self.ignored_codes.update(ignored)
+            self.warnings.extend(warnings)
+            if effects:
+                self._walk(effects, depth + 1)
+            return
+        record = key not in self._common_effects
+        if record:
+            start, blocks = len(self._effects), self.block_id
+            dialogue = self._dialogue_seen
+            ignored, warning = self.ignored_codes.copy(), len(self.warnings)
         self.call_path.append(idx)
         self.ce_stack.append(ce_id)
         self.ce_names.append(_ce_label(ce_id, ce))
         try:
             self._walk(ce.get("list") or [], depth + 1)
+            if record:
+                self._common_effects[key] = None
+                if self._dialogue_seen == dialogue:
+                    self._common_effects[key] = (
+                        self._effects[start:], self.block_id - blocks,
+                        self.ignored_codes - ignored, self.warnings[warning:])
         finally:
             self.call_path.pop()
             self.ce_stack.pop()
             self.ce_names.pop()
+            if not self.ce_stack:
+                self._effects.clear()
 
     # ------------------------------------------------------------------ 分支
 

@@ -93,7 +93,9 @@ class Node:
                 return t
         return ""
 
-    def to_dict(self) -> dict:
+    def to_dict(self, line_cache=None) -> dict:
+        # 汇合段共享同一个只读 lines 列表，序列化时也只生成一次图层和条件块。
+        cached = line_cache.get(id(self.lines)) if line_cache is not None else None
         d = {
             "id": self.id,
             "unit": self.unit,
@@ -106,7 +108,7 @@ class Node:
             "source": dict(self.source),
             "firstText": self.first_text,
             "lineCount": len(self.lines),
-            "lines": [
+            "lines": cached if cached is not None else [
                 {
                     # cmd 是这条对话在「执行单元指令表」里的下标（101 的位置），
                     # dp 是它套了几层公共事件（117 inline 的深度）。
@@ -125,6 +127,8 @@ class Node:
                 for ln in self.lines
             ],
         }
+        if line_cache is not None:
+            line_cache[id(self.lines)] = d["lines"]
         if self.hidden:
             d["hidden"] = True
             d["rep"] = self.rep
@@ -1467,6 +1471,7 @@ def _expand_choices(graph, pages):
         if root.id not in pages:
             continue
         queue = [(root, pages[root.id], set(), {})]
+        segments = {}
         leaves = []
         for node, commands, inherited, pictures in queue:
             if node.branch:
@@ -1478,11 +1483,16 @@ def _expand_choices(graph, pages):
             segment = list(prefix)
             if not segment or segment[-1]["code"] != 0 or segment[-1].get("indent"):
                 segment.append({"code": 0, "indent": 0, "parameters": []})
-            node.lines = interp.run(segment, node.source, initial_pics=pictures)
+            # 汇合段常被多个选项重复引用。仅在同一棵树、指令和入口图层都一致时复用。
+            key = json.dumps([segment, [pic.to_dict() for pic in pictures.values()]], ensure_ascii=False)
+            if key not in segments:
+                lines = interp.run(segment, node.source, initial_pics=pictures)
+                segments[key] = lines, interp.steps, interp.switch_writes, interp.pics
+            node.lines, steps, writes, exit_pictures = segments[key]
             node.source.pop("staticSteps", None)
-            if interp.steps and any(isinstance(step, dict) for step in interp.steps):
-                node.source["staticSteps"] = interp.steps
-            switches = inherited | set(interp.switch_writes)
+            if steps and any(isinstance(step, dict) for step in steps):
+                node.source["staticSteps"] = steps
+            switches = inherited | writes
             node.source["segment"] = segment
             node.source["turns_on"] = sorted(switches)
             _refresh(node)
@@ -1504,7 +1514,7 @@ def _expand_choices(graph, pages):
                 choice["targets"][str(idx)] = child.id
                 graph.nodes.append(child)
                 branches.append({"from": node.id, "to": child.id, "kind": "branch", "label": label})
-                queue.append((child, rest, switches, interp.pics))
+                queue.append((child, rest, switches, exit_pictures))
             node.source["choice"] = choice
         exits[root.id] = leaves
 
@@ -1588,8 +1598,9 @@ def _unit_key(ctx: dict, idx: int) -> str:
 
 def to_payload(graph: Graph) -> dict:
     nodes = []
+    line_cache = {}
     for n in graph.nodes:
-        d = n.to_dict()
+        d = n.to_dict(line_cache)
         d["pos"] = getattr(n, "pos", {"depth": 0, "x": 0})
         nodes.append(d)
     return {

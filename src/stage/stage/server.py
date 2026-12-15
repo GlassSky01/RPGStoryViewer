@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import traceback
 import webbrowser
@@ -47,7 +48,8 @@ BUNDLE_FORMAT = "rpgcg-stage-bundle"
 # bundle 22 = 区分图片脚本和需要地图环境的独立公共事件
 # bundle 23 = 静态公共事件保留选项树
 # bundle 24 = 独立公共事件和条件内选项拆分为分支节点
-BUNDLE_VERSION = 24
+# 25 = 相同对白和图层只存一份，24 的节点结构兼容
+BUNDLE_VERSION = 25
 # state 6 = in 改成「父节点出口的原样继承」（不再每次重新进图）+ 落点按节点算，
 #           旧 in 里玩家全站在地图入口，不能再信
 # state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了
@@ -817,6 +819,52 @@ def clean_picture_aliases(root: Path) -> dict[str, str]:
     return aliases
 
 
+def _read_bundle(path: Path, gid: str) -> dict | None:
+    # 写入时版本在文件头。过期的大图不必先加载并反序列化再丢弃。
+    with path.open("rb") as stream:
+        header = stream.read(256)
+        version = re.match(rb'\s*\{\s*"format"\s*:\s*"rpgcg-stage-bundle"\s*,\s*"version"\s*:\s*(\d+)\s*,', header)
+        if version and int(version[1]) not in (24, BUNDLE_VERSION):
+            return None
+        stream.seek(0)
+        doc = json.load(stream)
+    if (doc.get("format") == BUNDLE_FORMAT and doc.get("version") in (24, BUNDLE_VERSION)
+            and doc.get("gameId") == gid and isinstance(doc.get("graph"), dict)):
+        graph = doc["graph"]
+        if doc["version"] == BUNDLE_VERSION:
+            pool = graph.pop("linePool")
+            for node in graph["nodes"]:
+                node["lines"] = [pool[i] for i in node["lines"]]
+        return doc
+    return None
+
+
+def _indexed_graph(graph: dict, *, cards=False) -> dict:
+    """缓存和首屏共用对白索引。回放接口继续使用完整节点。"""
+    nodes, pool, buckets = [], [], {}
+    for node in graph.get("nodes", []):
+        src = node.get("source", {})
+        if cards:
+            src = {k: v for k, v in src.items() if k not in ("segment", "staticSteps", "commonPictures")}
+        indices = []
+        for line in node.get("lines", []):
+            # 先按常用字段分桶，再比较完整内容，保留同文不同画面和分支。
+            key = (line.get("cmd"), tuple(line.get("t", ())), tuple(line.get("calls", ())))
+            bucket = buckets.setdefault(key, [])
+            for i in bucket:
+                if pool[i] == line:
+                    break
+            else:
+                i = len(pool)
+                pool.append(line)
+                bucket.append(i)
+            indices.append(i)
+        nodes.append({**node, "source": src, "lines": indices})
+    if cards:
+        pool = [{k: line[k] for k in ("t", "c", "blocks") if line.get(k)} for line in pool]
+    return {**graph, "nodes": nodes, "linePool": pool}
+
+
 def open_game(raw: str) -> dict:
     hit = resolve_game(raw)
     if not hit:
@@ -829,29 +877,24 @@ def open_game(raw: str) -> dict:
     sd = stage_dir(www)
     graph_payload = None
     source = "parse"
+    staged = False
     title = root.name
 
     bp = sd / "bundle.json"
     mp = sd / "meta.json"
     if bp.is_file():
         try:
-            doc = json.loads(bp.read_text(encoding="utf-8"))
-            # 版本也必须一致：改过构图/分层后，旧缓存里的坐标就是错的
-            if (
-                doc.get("format") == BUNDLE_FORMAT
-                and doc.get("version") == BUNDLE_VERSION
-                and doc.get("gameId") == gid
-            ):
+            doc = _read_bundle(bp, gid)
+            if doc is not None:
                 graph_payload = doc.get("graph") or {}
                 source = "stage"
+                staged = doc["version"] == BUNDLE_VERSION
                 title = doc.get("title") or title
         except Exception:
             graph_payload = None
 
     env = {}
     if graph_payload is None:
-        # 重建时及时释放旧图，避免两份大型指令树同时驻留。
-        doc = None
         try:
             g, graph_payload, env = build_graph(root)
         except Exception as exc:  # noqa: BLE001
@@ -873,7 +916,7 @@ def open_game(raw: str) -> dict:
             "pictureAliases": clean_picture_aliases(root),
             "id": gid,
             "title": title or root.name,
-            "staged": bp.is_file(),
+            "staged": staged,
             "source": source,
         }
     recent_add(root, www, title or root.name)
@@ -894,7 +937,7 @@ def open_game(raw: str) -> dict:
         "www": str(www),
         "nodes": sum(1 for n in (graph_payload.get("nodes") or []) if _playable(n)),
         "edges": len(graph_payload.get("edges") or []),
-        "staged": bp.is_file(),
+        "staged": staged,
         "stageDir": str(sd),
         "source": source,
         "screen": screen or [816, 624],
@@ -925,7 +968,7 @@ def write_stage() -> dict:
         "gameId": g["id"],
         "title": g["title"],
         "root": str(g["root"]),
-        "graph": graph_payload,
+        "graph": _indexed_graph(graph_payload),
     }
     meta = {
         "app": APP_NAME,
@@ -941,7 +984,15 @@ def write_stage() -> dict:
         "builtAt": __import__("time").strftime("%Y-%m-%d %H:%M:%S"),
     }
     try:
-        (sd / "bundle.json").write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
+        # 更新旧缓存时先写完整的临时文件，失败时仍可读取上一版。
+        tmp = tempfile.NamedTemporaryFile(dir=sd, delete=False)
+        temp_path = Path(tmp.name)
+        try:
+            with tmp:
+                tmp.write(json.dumps(bundle, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            temp_path.replace(sd / "bundle.json")
+        finally:
+            temp_path.unlink(missing_ok=True)
         (sd / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         if DRIVER_JS.is_file():
             shutil.copyfile(DRIVER_JS, sd / "driver.js")
@@ -1012,6 +1063,8 @@ class Handler(SimpleHTTPRequestHandler):
                 from .graph import display_layout
 
                 graph = State.graph or {"nodes": [], "edges": [], "game": {}}
+                if parse_qs(urlparse(self.path).query).get("view") == ["cards"]:
+                    graph = _indexed_graph(graph, cards=True)
                 return self._json({**graph, **display_layout(graph), "stateParents": node_parents(graph),
                                    "conditions": read_conditions(State.game)})
             if path == "/api/ping":

@@ -7,6 +7,51 @@ from unittest.mock import Mock, patch
 from stage import graph, server
 
 
+class LoadingTests(unittest.TestCase):
+    def test_old_bundle_is_replaced_and_second_open_uses_cache(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            sd = root / ".stage"
+            sd.mkdir()
+            path = sd / "bundle.json"
+            path.write_text('{"format":"rpgcg-stage-bundle","version":21,"graph":{}}')
+            line = {"cmd": 0, "t": ["hello"], "p": [{"name": "a"}]}
+            node = {"id": "ce1", "source": {"segment": [{"code": 0}]},
+                    "lines": [line, line, dict(line, p=[])]}
+            payload = {"nodes": [node], "edges": []}
+            with patch.object(server, "resolve_game", return_value=(root, root)), \
+                 patch.object(server, "build_graph", return_value=(None, payload, {})) as build, \
+                 patch.object(server, "recent_add"), \
+                 patch.object(server.State, "graph", {}), patch.object(server.State, "game", None), \
+                 patch.object(server.State, "states", {}):
+                self.assertFalse(server.open_game(folder)["staged"])
+                self.assertTrue(server.write_stage()["ok"])
+                self.assertTrue(server.open_game(folder)["staged"])
+                build.assert_called_once()
+                self.assertEqual(server.State.graph, payload)
+                view = server._indexed_graph(server.State.graph, cards=True)
+                self.assertEqual(view["nodes"][0]["lines"], [0, 0, 1])
+                self.assertNotIn("segment", view["nodes"][0]["source"])
+                self.assertEqual(view["linePool"][0], {"t": ["hello"]})
+                self.assertIn("segment", server.State.graph["nodes"][0]["source"])
+
+    def test_common_effects_preserve_input_pictures_and_condition_ids(self):
+        game = graph.GameData(Path("."), Path("."), Path("."))
+        def cmd(code, *params):
+            return {"code": code, "indent": 0, "parameters": list(params)}
+        game.common_events[1] = {"list": [cmd(111, 0, 3, 0),
+            dict(cmd(121, 2, 2, 0), indent=1), cmd(412),
+            cmd(232, 1, 0, 0, 0, 12, 34, 100, 100, 255, 0)]}
+        interp = graph.Interpreter(game)
+        for name in ("first", "second"):
+            rows = [cmd(231, 1, name), cmd(117, 1), cmd(111, 0, 4, 0),
+                    cmd(101), cmd(401, "test"), cmd(412)]
+            line = interp.run(rows, {})[0]
+            self.assertEqual((line.pics[0].name, line.pics[0].x), (name, 12))
+            self.assertEqual(interp.switch_writes, {2})
+            self.assertEqual(line.branch_blocks[0].key, 2)
+
+
 class CommonEventTests(unittest.TestCase):
     def test_static_nested_choices_keep_indices_cancel_and_empty_branch(self):
         interp = graph.Interpreter(graph.GameData(Path("."), Path("."), Path(".")))

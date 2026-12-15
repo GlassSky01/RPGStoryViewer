@@ -68,9 +68,15 @@
 
   // ------------------------------------------------------------ 数据
   function load() {
-    return fetch('/data/graph.json')
+    return fetch('/data/graph.json?view=cards')
       .then(function (r) { return r.json(); })
       .then(function (g) {
+        if (g.linePool) {
+          g.nodes.forEach(function (n) {
+            n.lines = n.lines.map(function (i) { return g.linePool[i]; });
+          });
+          delete g.linePool;
+        }
         state.graph = g;
         state.selectedCards.clear();
         state.pendingCards.clear();
@@ -1578,9 +1584,8 @@
     state.edges.forEach(function (e) {
       if (e.kind === 'branch' || e.kind === 'switch') branchy[e.from] = 1;
     });
-    state.nodes.forEach(function (n) {
-      var g = document.querySelector('.node[data-id="' + cssEsc(n.id) + '"]');
-      if (!g) return;
+    graphCards.forEach(function (g) {
+      var n = state.byId[g.dataset.id];
       var ok = true;
       if (state.filter === 'scene' && n.kind !== 'scene') ok = false;
       if (state.filter === 'branch' && !branchy[n.id]) ok = false;
