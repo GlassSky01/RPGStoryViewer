@@ -1012,7 +1012,8 @@ class Handler(SimpleHTTPRequestHandler):
                 from .graph import display_layout
 
                 graph = State.graph or {"nodes": [], "edges": [], "game": {}}
-                return self._json({**graph, **display_layout(graph), "conditions": read_conditions(State.game)})
+                return self._json({**graph, **display_layout(graph), "stateParents": node_parents(graph),
+                                   "conditions": read_conditions(State.game)})
             if path == "/api/ping":
                 return self._json({"ok": True, "app": APP_NAME, "version": APP_VERSION})
             if path == "/api/state":
