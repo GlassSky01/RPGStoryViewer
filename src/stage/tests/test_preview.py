@@ -8,6 +8,17 @@ from stage import graph, server
 
 
 class LoadingTests(unittest.TestCase):
+    def test_positions_are_scoped_and_reset_survives_delayed_save(self):
+        with TemporaryDirectory() as folder, patch.object(server.State, "game", {"id": "g", "www": Path(folder)}):
+            body = {"gameId": "g", "mode": "default", "snapshot": {"time": 1, "base": {"a": [3, 4]}}}
+            self.assertFalse(server.save_positions({**body, "gameId": "other"}))
+            self.assertTrue(server.save_positions(body))
+            self.assertTrue(server.save_positions({**body, "mode": "page-first"}))
+            self.assertTrue(server.save_positions({**body, "snapshot": {"time": 2}}))
+            self.assertTrue(server.save_positions(body))
+            self.assertEqual(server.read_positions(server.State.game),
+                             {"default": {"time": 2}, "page-first": body["snapshot"]})
+
     def test_old_bundle_is_replaced_and_second_open_uses_cache(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

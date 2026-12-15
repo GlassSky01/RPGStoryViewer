@@ -4,6 +4,8 @@
   var XGAP = 210;
   var YGAP = 108;
   var CHOICE_YGAP = 88;
+  var COMPONENT_GAP = 1;
+  var COLUMN_ADJUSTMENT_PASSES = 4;
   var NW = 158;
   var NH = 52;
   var ENTRY_MARKER_OFFSET = 10;
@@ -123,15 +125,13 @@
     return 'simplified';
   }
 
-  function rebuildLayout() {
+  function rebuildLayout(reset) {
     var g = state.graph;
-    var layout = g[LAYOUTS[state.layoutMode].field];
-    var omitted = new Set(layout ? (layout.omittedEdges || layout.omittedPageEdges) : []);
     var orRoles = g.orEdgeRoles || {};
-    state.displayDepth = layout ? layout.displayDepth : g.displayDepth;
+    state.displayDepth = g.displayDepth;
     state.cardEdges = [];
     state.edges.forEach(function (e, index) {
-      if (e.kind === 'entry' || omitted.has(index)) return;
+      if (e.kind === 'entry') return;
       var from = state.byId[state.repOf[e.from] || e.from];
       var to = state.byId[state.repOf[e.to] || e.to];
       if (!from || !to || from.hidden || to.hidden || from.id === to.id) return;
@@ -140,14 +140,15 @@
         styleKind: orRole === 'other' ? 'switchOr' : e.kind });
     });
     state.cardPositions = layoutCards();
+    state.moved = {};
+    if (!reset) restorePositions();
     state.layoutVersion = computeLayoutVersion();
     buildEdgeSettings();
     $('#resetpos').disabled = !state.vis.length;
-    try { state.moved = JSON.parse(localStorage.getItem(posKey()) || '{}') || {}; }
-    catch (e) { state.moved = {}; }
     render();
     applyFilter();
-    restoreView();
+    if (reset) fit();
+    else restoreView();
   }
 
   // ------------------------------------------------------------ 坐标
@@ -216,170 +217,792 @@
 
     children.forEach(function (_, root) {
       if (parent.has(root)) return;
-      var parts = measure(root), left = 0, right = 0;
+      var parts = measure(root);
+      var left = 0, right = 0;
       parts.forEach(function (p) {
         left = Math.min(left, p.x);
         right = Math.max(right, p.x);
       });
-      parts.forEach(function (p) { p.x = (p.x - left) / XGAP; });
-      trees.set(root, { parts: parts, width: 1 + (right - left) / XGAP });
+      // 先对整棵树的宽度取整。偶数列的根落在中线，布局单元仍使用整数列。
+      var columns = Math.ceil((right - left + NW) / XGAP);
+      var offset = columns % 2 ? 0 : 0.5;
+      parts.forEach(function (p) { p.x = p.x / XGAP + offset; });
+      trees.set(root, { parts: parts });
     });
     return { trees: trees, parent: parent };
   }
 
+  // 树内保留像素坐标，仅在卡片实际覆盖的网格行上预留左右边界。
+  function gridRows(cards) {
+    var rows = [], pad = (XGAP - NW) / 2;
+    cards.forEach(function (p) {
+      var yPad = YGAP / 2 - (p.half || NH / 2);
+      var left = Math.floor(p.x + pad / XGAP + 1e-8);
+      var right = Math.ceil(p.x - pad / XGAP - 1e-8);
+      for (var y = Math.floor((p.y + yPad) / YGAP); y <= Math.ceil((p.y - yPad) / YGAP); y++) {
+        var row = rows[y] || (rows[y] = { left: left, right: right });
+        row.left = Math.min(row.left, left);
+        row.right = Math.max(row.right, right);
+      }
+    });
+    return rows;
+  }
+
+  function intersectsRows(a, dx, b) {
+    return a.rows.some(function (row, i) {
+      var other = b.rows[a.depth + i - b.depth];
+      return other && a.x + dx + row.left <= b.x + other.right &&
+        b.x + other.left <= a.x + dx + row.right;
+    });
+  }
+
   // 每棵玩家选择树作为一个整体。外部连线仍然从具体的选项卡片出发。
   function layoutCards() {
+    // 在构建布局单元前分流。入口标记和默认隐藏的 OR 边不构成剧情连接。
+    var connected = new Set(), isolated = [];
+    state.cardEdges.forEach(function (link) {
+      if (link.orRole === 'other' || (link.edge.kind === 'branch' && !link.to.source.choiceParent)) return;
+      connected.add(link.from);
+      connected.add(link.to);
+    });
     var choices = choiceTrees(), owner = new Map(), units = [];
     state.vis.slice().sort(compareCardOrder).forEach(function (n) {
+      if (!connected.has(n)) {
+        isolated.push(n);
+        return;
+      }
       if (choices.parent.has(n)) return;
       var tree = choices.trees.get(n);
-      var unit = { node: n, cards: new Map(), children: [], parent: null,
-        width: tree ? tree.width : 1, height: 1 };
+      var unit = { node: n, cards: new Map(), links: [], rank: 0, height: 1 };
       (tree ? tree.parts : [{ node: n, x: 0, y: 0 }]).forEach(function (p) {
         owner.set(p.node, unit);
         unit.cards.set(p.node, p);
-        unit.height = Math.max(unit.height, 1 + p.y / YGAP);
+        unit.height = Math.max(unit.height, 1 + Math.ceil(p.y / YGAP));
       });
+      unit.rows = gridRows(unit.cards);
+      unit.left = Math.min(...unit.rows.map(function (row) { return row.left; }));
+      unit.right = Math.max(...unit.rows.map(function (row) { return row.right; }));
       units.push(unit);
     });
 
     var preferred = { simplified: 'switch', 'page-first': 'page' }[state.layoutMode];
-    var parents = state.graph.stateParents || {}, candidates = [], seen = new Set();
+    var neighbors = new Map(units.map(function (u) { return [u.node, new Set()]; }));
+    var parents = state.graph.stateParents || {}, candidates = [], linked = new Set();
     state.cardEdges.forEach(function (link) {
       var a = owner.get(link.from), b = owner.get(link.to), e = link.edge;
       if (!a || !b) return;
       if (choices.parent.get(link.to) === link.from && e.kind === 'branch') {
-        if (!seen.has(link.to)) link.trunk = true;
-        seen.add(link.to);
+        if (!linked.has(link.to)) link.trunk = true;
+        linked.add(link.to);
         return;
       }
-      if (a === b || b.node !== link.to || e.kind === 'order' ||
+      if (a === b || link.orRole === 'other' || e.kind === 'branch') return;
+      var key = link.from.id + '>' + link.to.id;
+      if (!linked.has(key)) {
+        linked.add(key);
+        var delta = b.cards.get(link.to).x - a.cards.get(link.from).x;
+        a.links.push({ other: b, delta: delta, edge: link });
+        b.links.push({ other: a, delta: -delta });
+      }
+      neighbors.get(a.node).add(b.node);
+      neighbors.get(b.node).add(a.node);
+      if (b.node !== link.to || e.kind === 'order' ||
           (e.weak && e.kind !== 'page' && e.kind !== 'switch')) return;
       var parent = parents[e.to];
       var inherited = parent && (state.repOf[parent] || parent) === link.from.id;
-      // 每项权重大于后续各项之和，保证所选模式和实际继承关系优先。
-      var score = (preferred && e.kind === preferred ? 32 : 0) + (inherited ? 16 : 0) +
-        (link.orRole !== 'other' ? 8 : 0) + (!e.weak ? 4 : 0) +
+      // 仅用于打破循环，优先保留实际继承关系。
+      var score = (inherited ? 16 : 0) + (!e.weak ? 4 : 0) +
         (cardDepth(link.from) < cardDepth(link.to) ? 2 : 0) +
         (link.from.source.map === link.to.source.map ? 1 : 0);
       candidates.push({ a: a, b: b, link: link, score: score });
     });
-    // 先确定优先级高的父边，遇到回路则保留为辅助连线。
+    // 先排除回边，再计算用于选择主父节点的初始深度。
+    var ordered = units.map(function (u) { return u.node; });
+    var incoming = new Map(ordered.map(function (n) { return [n, []]; }));
+    var outgoing = new Map(ordered.map(function (n) { return [n, new Set()]; }));
+    function reaches(start, target) {
+      var stack = [start], visited = new Set();
+      while (stack.length) {
+        var n = stack.pop();
+        if (n === target) return true;
+        if (visited.has(n)) continue;
+        visited.add(n);
+        outgoing.get(n).forEach(function (child) { stack.push(child); });
+      }
+      return false;
+    }
     candidates.sort(function (a, b) { return b.score - a.score; });
     candidates.forEach(function (edge) {
-      var a = edge.a, b = edge.b;
-      if (b.parent) return;
-      for (var p = a; p; p = p.parent) if (p === b) return;
-      b.parent = a;
-      b.anchor = a.cards.get(edge.link.from).x - b.cards.get(edge.link.to).x;
-      a.children.push(b);
-      edge.link.trunk = true;
+      var a = edge.a.node, b = edge.b.node;
+      if (reaches(b, a)) return;
+      outgoing.get(a).add(b);
+      incoming.get(b).push({ from: a, sourceCard: edge.link.from, edge: edge.link.edge, link: edge.link });
     });
 
-    // 从叶子向下算整棵子树的边界。子树按出发列排序，单后继与出发卡对齐。
-    var roots = units.filter(function (u) { return !u.parent; });
-    var order = roots.slice();
-    for (var i = 0; i < order.length; i++) {
-      var u = order[i];
-      u.children.sort(function (a, b) {
-        return a.anchor - b.anchor || a.node.pos.x - b.node.pos.x || compareCardOrder(a.node, b.node);
+    // 选项树内的出发卡片可能比根节点更深。
+    var levels = new Map(), pending = new Map(), queue = [];
+    ordered.forEach(function (n) {
+      levels.set(n, 0);
+      var count = new Set(incoming.get(n).map(function (link) { return link.from; })).size;
+      pending.set(n, count);
+      if (!count) queue.push(n);
+    });
+    for (var k = 0; k < queue.length; k++) {
+      var parent = queue[k];
+      outgoing.get(parent).forEach(function (child) {
+        pending.set(child, pending.get(child) - 1);
+        if (pending.get(child)) return;
+        var deepest = -Infinity, ties = [];
+        incoming.get(child).forEach(function (option) {
+          var p = owner.get(option.from);
+          var depth = p.rank + p.cards.get(option.sourceCard).y;
+          if (depth > deepest) { deepest = depth; ties = []; }
+          if (depth === deepest) ties.push(option);
+        });
+        var matching = ties.filter(function (option) { return option.edge.kind === preferred; });
+        incoming.set(child, matching.length ? matching : ties);
+        owner.get(child).rank = deepest + YGAP;
+        levels.set(child, Math.round(deepest / YGAP) + 1);
+        queue.push(child);
       });
-      u.children.forEach(function (child) { order.push(child); });
     }
-    order.slice().reverse().forEach(function (u) {
-      var left = 0, right = u.width, top = u.height, cursor = -Infinity;
-      u.children.forEach(function (child) {
-        child.dx = Math.max(child.anchor, cursor + child.origin);
-        cursor = child.dx - child.origin + child.span;
-      });
-      if (u.children.length) {
-        var last = u.children[u.children.length - 1];
-        var shift = (last.dx - last.anchor) / 2;
-        u.children.forEach(function (child) {
-          child.dx -= shift;
-          left = Math.min(left, child.dx - child.origin);
-          right = Math.max(right, child.dx - child.origin + child.span);
-          top = Math.max(top, u.height + child.rows);
+
+    var seen = new Set(), components = [];
+    ordered.forEach(function (n) {
+      if (seen.has(n)) return;
+      var cards = [n];
+      seen.add(n);
+      for (var i = 0; i < cards.length; i++) {
+        neighbors.get(cards[i]).forEach(function (other) {
+          if (seen.has(other)) return;
+          seen.add(other);
+          cards.push(other);
         });
       }
-      u.origin = -left;
-      u.span = right - left;
-      u.rows = top;
+      components.push(cards);
+    });
+    components.sort(function (a, b) {
+      return b.length - a.length || compareCardOrder(a[0], b[0]);
     });
 
-    // 辅助线不改变父链，但用于拉近有关系的两棵树。
-    order.forEach(function (u) {
-      u.root = u.parent ? u.parent.root : u;
-      u.offset = u.parent ? u.parent.offset + u.dx : u.origin;
-      u.links = [];
-    });
-    candidates.forEach(function (edge) {
-      var a = edge.a, b = edge.b;
-      if (a.root === b.root) return;
-      var delta = a.offset + a.cards.get(edge.link.from).x - b.cards.get(edge.link.to).x - b.offset;
-      a.root.links.push({ tree: b.root, dx: delta });
-      b.root.links.push({ tree: a.root, dx: -delta });
-    });
-    packTrees(roots);
-    var positions = new Map();
-    order.forEach(function (u) {
-      var x = u.root.left + u.offset;
-      if (u.parent) u.depth = u.parent.depth + u.parent.height;
-      u.cards.forEach(function (p, n) {
-        positions.set(n.id, { x: x + p.x, depth: u.depth + p.y / YGAP });
+    var positions = new Map(), occupied = [];
+    components.forEach(function (cards) {
+      var layout = placeComponent(cards, incoming, levels);
+      var columns = layout.columns;
+      tightenColumns(Array.from(layout.rows.keys()).sort(function (a, b) { return a - b; })
+        .map(function (depth) { return layout.rows.get(depth); }), columns, neighbors, layout.depths);
+      cards.forEach(function (n) {
+        var u = owner.get(n);
+        u.x = columns.get(n);
       });
+      refineComponent(cards, owner, incoming);
+      // 逐行拼接，允许初始节点落在另一棵树的悬空分支下方。
+      var group = [], shift = 0;
+      cards.forEach(function (n) {
+        var u = owner.get(n);
+        u.rows.forEach(function (row, i) {
+          var box = { left: u.x + row.left, right: u.x + row.right, low: u.depth + i };
+          shift = Math.max(shift, -box.left);
+          occupied.forEach(function (q) {
+            if (q.low === box.low) shift = Math.max(shift, q.right + COMPONENT_GAP - box.left);
+          });
+          group.push(box);
+        });
+      });
+      group.forEach(function (box) {
+        box.left += shift;
+        box.right += shift;
+        occupied.push(box);
+      });
+      cards.forEach(function (n) { owner.get(n).x += shift; });
+    });
+
+    var x = compactEmptyColumns(units);
+    units.forEach(function (u) {
+      u.cards.forEach(function (p, card) {
+        positions.set(card.id, { x: u.x + p.x, depth: u.depth + p.y / YGAP });
+      });
+    });
+    if (!isolated.length) return positions;
+    // 独立网格按卡片纵横比估算列数，避免孤立节点把画布拉成一长排。
+    var columns = Math.ceil(Math.sqrt(isolated.length * YGAP / XGAP));
+    isolated.forEach(function (n, i) {
+      positions.set(n.id, { x: x + i % columns, depth: Math.floor(i / columns) });
     });
     return positions;
   }
 
-  // 由节点面积估算画布宽度。超宽选项树单独占一排，不拉长其余剧情组。
-  function packTrees(roots) {
-    if (!roots.length) return;
-    var area = 0;
-    roots.forEach(function (u) {
-      u.cols = Math.ceil(u.span);
-      u.connected = 0;
-      area += u.cols * u.rows;
+  // 合并全图的横向占用区间。只平移整棵选择树，保留树内的空隙和像素偏移。
+  function compactEmptyColumns(units) {
+    var next = 0, removed = 0;
+    units.slice().sort(function (a, b) {
+      return (a.x + a.left) - (b.x + b.left);
+    }).forEach(function (u) {
+      var left = u.x + u.left;
+      if (left > next) removed += left - next;
+      next = Math.max(next, u.x + u.right + 1);
+      u.x -= removed;
     });
-    var width = Math.ceil(Math.sqrt(area * 1.6 * YGAP / XGAP));
-    var heights = new Array(width).fill(0);
-    var waiting = new Set(roots.sort(function (a, b) {
-      return (b.cols > width) - (a.cols > width) || b.links.length - a.links.length ||
-        b.cols - a.cols || b.rows - a.rows || compareCardOrder(a.node, b.node);
-    }));
-    var frontier = new Set(), sorted = waiting.values();
-    while (waiting.size) {
-      var u = null;
-      frontier.forEach(function (v) {
-        if (!u || v.connected > u.connected) u = v;
-      });
-      if (!u) u = sorted.next().value;
-      frontier.delete(u);
-      waiting.delete(u);
-      var links = u.links.filter(function (l) { return !waiting.has(l.tree); });
-      var best = Infinity;
-      for (var x = 0; x <= Math.max(width - u.cols, 0); x++) {
-        var y = 0;
-        for (var k = x; k < Math.min(x + u.cols, width); k++) y = Math.max(y, heights[k]);
-        var score = y;
-        links.forEach(function (l) {
-          score += 2 * Math.abs(x + l.dx - l.tree.left) + Math.abs(y - l.tree.depth);
+    return next - removed;
+  }
+
+  // 以全部可见普通边的跨度评估整组布局。每轮使用上一轮的邻居坐标。
+  function refineComponent(cards, owner, incoming) {
+    var units = cards.map(function (n) { return owner.get(n); });
+    units.sort(function (a, b) { return a.rank - b.rank || a.x - b.x || compareCardOrder(a.node, b.node); });
+    var best = Infinity, bestAligned = -1, snapshot;
+    for (var pass = 0; pass < 4; pass++) {
+      var families = new Map(), placed = [];
+      units.forEach(function (u) {
+        var anchors = u.links.map(function (l) { return l.other.x + l.delta; });
+        var options = incoming.get(u.node);
+        var pick = null;
+        function tryColumn(x, option, offset) {
+          var span = 0, aligned = 0;
+          anchors.forEach(function (a) {
+            span += Math.abs(x - a);
+            if (Math.abs(x - a) < 1e-8) aligned++;
+          });
+          if (!pick || span < pick.span - 1e-8 ||
+              (Math.abs(span - pick.span) < 1e-8 && (aligned > pick.aligned ||
+                (aligned === pick.aligned && offset === 0 && pick.offset !== 0)))) {
+            pick = { x: x, option: option, offset: offset, span: span, aligned: aligned };
+          }
+        }
+        if (!options.length) {
+          // 初排先给整棵树留宽度，避免抢占邻树的主干列。后续横移按实际行收紧。
+          var blocked = [];
+          placed.forEach(function (v) {
+            blocked.push([v.x + v.left - u.right - 1, v.x + v.right - u.left + 1]);
+          });
+          blocked.sort(function (a, b) { return a[0] - b[0]; });
+          var target = anchors.length ? nearestMedian(anchors, pass % 2 ? -Infinity : u.x) : u.x;
+          var left = -Infinity;
+          function gap(right) {
+            var lo = Math.ceil(left - 1e-8), hi = Math.floor(right + 1e-8);
+            if (hi < lo) return;
+            tryColumn(Math.max(lo, Math.min(hi, Math.round(target))), null);
+            anchors.forEach(function (a) {
+              if (a >= lo && a <= hi) tryColumn(Math.round(a), null);
+            });
+          }
+          blocked.forEach(function (interval) {
+            gap(interval[0]);
+            left = Math.max(left, interval[1]);
+          });
+          gap(Infinity);
+        }
+        options.forEach(function (option) {
+          var parent = owner.get(option.from), card = parent.cards.get(option.sourceCard);
+          var range = families.get(option.sourceCard) || { min: 0, max: 0 };
+          // 每次最多向左右各延伸一列，中间列只能由同一主父的直接子节点填充。
+          for (var col = range.min - 1; col <= range.max + 1; col++) {
+            if (col === 0 && range.centerTaken) continue;
+            tryColumn(parent.x + Math.round(card.x) + col, option, col);
+          }
         });
-        if (score < best) {
-          best = score;
-          u.left = x;
-          u.depth = y;
+        if (pick.option) {
+          var key = pick.option.sourceCard, range = families.get(key) || { min: 0, max: 0 };
+          range.min = Math.min(range.min, pick.offset);
+          range.max = Math.max(range.max, pick.offset);
+          if (pick.offset === 0) range.centerTaken = true;
+          families.set(key, range);
+        }
+        u.x = pick.x;
+        u.primary = pick.option;
+        if (!u.primary) placed.push(u);
+      });
+      alignFinalColumns(units, owner);
+      var total = 0, aligned = 0;
+      units.forEach(function (u) {
+        u.links.forEach(function (l) {
+          var span = Math.abs(u.x - l.other.x - l.delta);
+          total += span;
+          if (span < 1e-8) aligned++;
+        });
+      });
+      if (total < best - 1e-8 || (Math.abs(total - best) < 1e-8 && aligned > bestAligned)) {
+        bestAligned = aligned;
+        best = total;
+        snapshot = units.map(function (u) {
+          return { x: u.x, primary: u.primary };
+        });
+      }
+    }
+    units.forEach(function (u, i) {
+      Object.assign(u, snapshot[i]);
+      if (u.primary) u.primary.link.trunk = true;
+    });
+    balanceBranches(units, owner);
+  }
+
+  // 初排时子节点可能还在使用上一轮坐标。定层之前按真实端点重新比较。
+  function alignFinalColumns(units, owner) {
+    var families = new Map(), affected = new Map();
+    units.forEach(function (u) {
+      affected.set(u, new Set());
+    });
+    units.slice().reverse().forEach(function (u) {
+      if (!u.primary) return;
+      var source = u.primary.sourceCard, parent = owner.get(source);
+      if (!families.has(source)) families.set(source, []);
+      families.get(source).push(u);
+      affected.get(parent).add(source);
+      affected.get(u).add(source);
+    });
+
+    function offset(u) {
+      var source = u.primary.sourceCard, p = owner.get(source);
+      return u.x - p.x - Math.round(p.cards.get(source).x);
+    }
+    function valid(source) {
+      var cols = new Set(), min = 0, max = 0;
+      for (var child of families.get(source)) {
+        var dx = offset(child), col = Math.round(dx);
+        if (Math.abs(dx - col) > 1e-8) return false;
+        if (!col && cols.has(0)) return false;
+        cols.add(col);
+        min = Math.min(min, col);
+        max = Math.max(max, col);
+      }
+      return cols.size === max - min + (cols.has(0) ? 1 : 0);
+    }
+    function score(u) {
+      var span = 0, aligned = 0, primary = 0;
+      u.links.forEach(function (l) {
+        var dx = Math.abs(u.x - l.other.x - l.delta);
+        span += dx;
+        if (dx < 1e-8) aligned++;
+      });
+      if (Math.abs(offset(u)) < 1e-8) primary++;
+      affected.get(u).forEach(function (source) {
+        if (owner.get(source) !== u) return;
+        families.get(source).forEach(function (child) {
+          if (Math.abs(offset(child)) < 1e-8) primary++;
+        });
+      });
+      return { span: span, primary: primary, aligned: aligned };
+    }
+    for (var pass = 0; pass < 4; pass++) {
+      var changed = false;
+      units.forEach(function (u) {
+        if (!u.primary) return;
+        var base = u.x - offset(u), limit = families.get(u.primary.sourceCard).length;
+        var start = u.x, bestX = start, best = score(u);
+        for (var col = -limit; col <= limit; col++) {
+          u.x = base + col;
+          if (Math.abs(u.x - start) < 1e-8) continue;
+          var next = score(u);
+          if (next.span > best.span + 1e-8) continue;
+          if (Math.abs(next.span - best.span) < 1e-8 &&
+              (next.primary < best.primary || (next.primary === best.primary && next.aligned <= best.aligned))) continue;
+          if (!Array.from(affected.get(u)).every(valid)) continue;
+          best = next;
+          bestX = u.x;
+        }
+        u.x = bestX;
+        if (start !== bestX) changed = true;
+      });
+      if (!changed) break;
+    }
+  }
+
+  // 先排小树，再尝试把拥挤列中的整棵子树移到另一侧或相邻的新列。
+  function balanceBranches(units, owner) {
+    var families = new Map();
+    units.forEach(function (u) { u.descendants = []; u.size = u.height; });
+    units.slice().reverse().forEach(function (u) {
+      if (!u.primary) return;
+      var source = u.primary.sourceCard, parent = owner.get(source);
+      parent.descendants.push(u);
+      parent.size += u.size;
+      if (!families.has(source)) families.set(source, []);
+      families.get(source).push(u);
+    });
+    var order = units.slice().sort(function (a, b) { return a.size - b.size; });
+    function evaluate() {
+      assignDepths(order, owner);
+      var longest = 0, sum = 0, height = 0, lines = [];
+      units.forEach(function (u) {
+        height = Math.max(height, u.end);
+        u.links.forEach(function (l) {
+          if (!l.edge) return;
+          var a = u.cards.get(l.edge.from), b = l.other.cards.get(l.edge.to);
+          lines.push([u.x + a.x, u.depth + a.y / YGAP, l.other.x + b.x, l.other.depth + b.y / YGAP]);
+        });
+        if (!u.primary) return;
+        var source = u.primary.sourceCard, parent = owner.get(source);
+        var distance = u.depth - parent.depth - parent.cards.get(source).y / YGAP;
+        sum += distance * (u.primary.edge.kind === 'page' ? 2 : 1);
+        longest = Math.max(longest, distance);
+      });
+      return sum + longest + 2 * height + crossingCount(lines);
+    }
+    var best = evaluate(), budget = 80;
+    families.forEach(function (list, source) {
+      if (list.length < 2 || budget <= 0) return;
+      var parent = owner.get(source), origin = parent.x + Math.round(parent.cards.get(source).x);
+      function column(u) { return u.x - origin; }
+      var loads = new Map();
+      list.forEach(function (u) { loads.set(column(u), (loads.get(column(u)) || 0) + u.size); });
+      list.sort(function (a, b) { return a.size - b.size; });
+      list.forEach(function (u) {
+        var from = column(u);
+        var vacates = loads.get(from) <= u.size + 1e-8;
+        if (!from || budget <= 0 || (vacates && loads.has(from + Math.sign(from)))) return;
+        var branch = new Set([u]), external = [];
+        branch.forEach(function (v) { v.descendants.forEach(function (c) { branch.add(c); }); });
+        branch.forEach(function (v) {
+          v.links.forEach(function (l) {
+            if (!branch.has(l.other)) external.push(v.x - l.other.x - l.delta);
+          });
+        });
+        var targets = new Set([-from, -1, 1, Math.min(0, ...loads.keys()) - 1, Math.max(0, ...loads.keys()) + 1]);
+        var chosen = from, gain = 0, chosenScore = best;
+        targets.forEach(function (to) {
+          if (budget <= 0 || (loads.get(to) || 0) >= loads.get(from)) return;
+          var inner = to - Math.sign(to);
+          if (inner && (!loads.has(inner) || (vacates && inner === from))) return;
+          var dx = to - from, extra = 0;
+          external.forEach(function (x) { extra += Math.abs(x + dx) - Math.abs(x); });
+          if (extra > 3 + 1e-8) return;
+          budget--;
+          branch.forEach(function (v) { v.x += dx; });
+          var score = evaluate();
+          branch.forEach(function (v) { v.x -= dx; });
+          // 多用一列至少要换回四个单位的纵向收益。
+          var benefit = best - score - 4 * Math.max(0, extra);
+          if (benefit > gain + 1e-8) { gain = benefit; chosen = to; chosenScore = score; }
+        });
+        if (chosen === from) return;
+        branch.forEach(function (v) { v.x += chosen - from; });
+        if (vacates) loads.delete(from);
+        else loads.set(from, loads.get(from) - u.size);
+        loads.set(chosen, (loads.get(chosen) || 0) + u.size);
+        best = chosenScore;
+      });
+    });
+    if (budget < 80) assignDepths(order, owner);
+    alternateAxes(units, owner, families, order, evaluate);
+  }
+
+  // 横移时保持当前层级，随后固定列重新排层。只接受总跨度缩短或同跨度下更紧凑的方案。
+  function alternateAxes(units, owner, families, placement, evaluate) {
+    if (units.length < 2) return;
+    var score = evaluate(), trials = 96;
+    var roots = units.filter(function (u) { return !u.primary; });
+    // 初始节点只在第零层移动，主子树跟随。交换或推移相邻初始节点后一起重新排层。
+    function moveRoots(start, dx, swap) {
+      var shifts = new Map([[start, dx]]);
+      for (var entry of shifts) {
+        var root = entry[0], step = entry[1];
+        for (var other of roots) {
+          if (root === other || !intersectsRows(root, step - (shifts.get(other) || 0), other)) continue;
+          if (shifts.has(other)) return false;
+          if (swap && (root !== start || other.x !== start.x + dx)) return false;
+          shifts.set(other, swap ? -dx : dx);
         }
       }
-      heights.fill(u.depth + u.rows + (u.rows > 1 ? 0.25 : 0), u.left, u.left + u.cols);
-      if (u.cols > width) u.left = (width - u.span) / 2;
-      u.links.forEach(function (l) {
-        if (waiting.has(l.tree)) {
-          l.tree.connected++;
-          frontier.add(l.tree);
+      if (swap && shifts.size !== 2) return false;
+      shifts.forEach(function (step, u) {
+        u.descendants.forEach(function (v) { shifts.set(v, step); });
+      });
+      var delta = 0, aligned = 0;
+      shifts.forEach(function (step, u) {
+        u.links.forEach(function (l) {
+          if (shifts.has(l.other) && !l.edge) return;
+          var before = Math.abs(u.x - l.other.x - l.delta);
+          var after = Math.abs(u.x + step - l.other.x - (shifts.get(l.other) || 0) - l.delta);
+          delta += after - before;
+          aligned += Number(after < 1e-8) - Number(before < 1e-8);
+        });
+      });
+      if (delta > 1e-8 || (delta > -1e-8 && aligned <= 0)) return false;
+      return { shifts: shifts, delta: delta, aligned: aligned };
+    }
+    for (var pass = 0; pass < 6 && trials > 0; pass++) {
+      var changed = false;
+      for (var root of roots) {
+        if (!trials) break;
+        var targets = new Set();
+        root.links.forEach(function (link) {
+          var dx = Math.round(link.other.x + link.delta - root.x);
+          if (dx) targets.add(dx);
+        });
+        for (var dx of targets) {
+          if (!trials) break;
+          var plans = [moveRoots(root, dx, true), moveRoots(root, Math.sign(dx), false)]
+            .filter(Boolean).sort(function (a, b) { return a.delta - b.delta || b.aligned - a.aligned; });
+          var accepted = plans.some(function (plan) {
+            if (!trials) return false;
+            trials--;
+            plan.shifts.forEach(function (step, u) { u.x += step; });
+            var next = evaluate();
+            if (next + 4 * plan.delta <= score + 1e-8) {
+              score = next;
+              return true;
+            }
+            plan.shifts.forEach(function (step, u) { u.x -= step; });
+            evaluate();
+            return false;
+          });
+          if (accepted) {
+            changed = true;
+            break;
+          }
         }
+      }
+      var order = units.slice().sort(function (a, b) { return b.depth - a.depth; });
+      for (var u of order) {
+        if (!u.primary || !trials) continue;
+        var source = u.primary.sourceCard, parent = owner.get(source);
+        var origin = parent.x + Math.round(parent.cards.get(source).x);
+        var from = u.x - origin;
+        if (!from) continue;
+        var cols = new Set();
+        families.get(source).forEach(function (sibling) {
+          if (sibling !== u) cols.add(sibling.x - origin);
+        });
+        // 移走后若留下空列，整组保持原位。
+        if (!cols.has(from) && cols.has(from + Math.sign(from))) continue;
+        var branch = new Set([u]), external = [];
+        branch.forEach(function (v) { v.descendants.forEach(function (child) { branch.add(child); }); });
+        branch.forEach(function (v) {
+          v.links.forEach(function (l) {
+            if (!branch.has(l.other)) external.push(v.x - l.other.x - l.delta);
+          });
+        });
+        var moves = [];
+        for (var col = Math.min(0, ...cols) - 1; col <= Math.max(0, ...cols) + 1; col++) {
+          if (col === from || (!col && cols.has(0))) continue;
+          var dx = col - from, delta = 0;
+          for (var x of external) delta += Math.abs(x + dx) - Math.abs(x);
+          if (delta <= 1e-8) moves.push({ dx: dx, delta: delta, col: col });
+        }
+        moves.sort(function (a, b) { return a.delta - b.delta || Math.abs(a.col) - Math.abs(b.col); });
+        for (var move of moves) {
+          if (!trials) break;
+          var blocked = units.some(function (v) {
+            if (branch.has(v)) return false;
+            for (var part of branch) {
+              if (intersectsRows(part, move.dx, v)) return true;
+            }
+            return false;
+          });
+          if (blocked) continue;
+          trials--;
+          branch.forEach(function (v) { v.x += move.dx; });
+          var next = evaluate();
+          if (next < score - 1e-8 || (next <= score + 1e-8 && (move.delta < -1e-8 || !move.col))) {
+            score = next;
+            changed = true;
+            break;
+          }
+          branch.forEach(function (v) { v.x -= move.dx; });
+          evaluate();
+        }
+      }
+      // 固定列，尝试交换同一组中的相邻子树。初始节点的子树共用底座。
+      var last = new Map();
+      for (var i = 0; i < placement.length && trials; i++) {
+        var child = placement[i];
+        if (!child.primary) continue;
+        var p = owner.get(child.primary.sourceCard);
+        var key = p.primary ? p : null;
+        var j = last.get(key);
+        last.set(key, i);
+        if (j === undefined) continue;
+        var previous = placement[j];
+        if (previous.depth === child.depth) continue;
+        trials--;
+        placement[j] = child;
+        placement[i] = previous;
+        var vertical = evaluate();
+        if (vertical < score - 1e-8) {
+          score = vertical;
+          changed = true;
+        } else {
+          placement[j] = previous;
+          placement[i] = child;
+          evaluate();
+        }
+      }
+      if (!changed) break;
+    }
+  }
+
+  // 用端点线段估算交叉，排除共用端点的连线，不依赖用户当前的绘制样式。
+  function crossingCount(lines) {
+    function side(a, x, y) {
+      return (a[2] - a[0]) * (y - a[1]) - (a[3] - a[1]) * (x - a[0]);
+    }
+    var count = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var a = lines[i];
+      for (var j = 0; j < i; j++) {
+        var b = lines[j];
+        if (side(a, b[0], b[1]) * side(a, b[2], b[3]) < -1e-8 &&
+            side(b, a[0], a[1]) * side(b, a[2], a[3]) < -1e-8) count++;
+      }
+    }
+    return count;
+  }
+
+  // 所有初始卡片共用第零层，作为一个固定的底座。其余节点从叶子向根合并。
+  function assignDepths(units, owner) {
+    var base = { children: [], contour: new Map(), height: 0 };
+    function extend(tree, x, low, high) {
+      var band = tree.contour.get(x);
+      if (!band) tree.contour.set(x, { low: low, high: high });
+      else {
+        band.low = Math.min(band.low, low);
+        band.high = Math.max(band.high, high);
+      }
+      tree.height = Math.max(tree.height, high);
+    }
+    units.forEach(function (u) {
+      u.depth = 0;
+      u.tree = u.primary ? { children: [], contour: new Map(), height: 0 } : base;
+      u.rows.forEach(function (row, i) {
+        for (var col = row.left; col <= row.right; col++) extend(u.tree, u.x + col, i, i + 1);
+      });
+    });
+    units.forEach(function (u) {
+      if (u.primary) owner.get(u.primary.sourceCard).tree.children.push(u);
+    });
+    var order = [base];
+    for (var i = 0; i < order.length; i++) {
+      order[i].children.forEach(function (u) { order.push(u.tree); });
+    }
+    for (var i = order.length - 1; i >= 0; i--) {
+      var tree = order[i], ends = new Map();
+      tree.children.forEach(function (u) {
+        var source = u.primary.sourceCard, parent = owner.get(source);
+        var card = parent.cards.get(source);
+        var col = u.x - parent.x - Math.round(card.x);
+        if (!ends.has(source)) ends.set(source, new Map());
+        var siblings = ends.get(source);
+        var offset = Math.ceil(Math.max(card.y / YGAP + 1, siblings.get(col) || 0) - 1e-8);
+        // 整棵子树可放在已有分支下方。各列保留连续区间，禁止在中间插入。
+        var blocked = [];
+        u.tree.contour.forEach(function (band, x) {
+          var placed = tree.contour.get(x);
+          if (placed) blocked.push([placed.low - band.high, placed.high - band.low]);
+        });
+        blocked.sort(function (a, b) { return a[0] - b[0]; });
+        for (var interval of blocked) {
+          if (interval[0] >= offset - 1e-8) break;
+          offset = Math.max(offset, Math.ceil(interval[1] - 1e-8));
+        }
+        u.depth = offset;
+        siblings.set(col, offset + u.tree.height);
+        u.tree.contour.forEach(function (band, x) {
+          extend(tree, x, offset + band.low, offset + band.high);
+        });
+        u.tree.contour.clear();
       });
     }
+    order.forEach(function (tree) {
+      tree.children.forEach(function (u) { u.depth += owner.get(u.primary.sourceCard).depth; });
+    });
+    units.forEach(function (u) {
+      u.end = u.depth + u.tree.height;
+      delete u.tree;
+    });
+  }
+
+  function placeComponent(cards, incoming, levels) {
+    var rows = new Map(), columns = new Map(), depths = new Map();
+    cards.forEach(function (n) {
+      var depth = levels.get(n);
+      depths.set(n, depth);
+      if (!rows.has(depth)) rows.set(depth, []);
+      rows.get(depth).push(n);
+    });
+    var orderedDepths = Array.from(rows.keys()).sort(function (a, b) { return a - b; });
+    orderedDepths.forEach(function (depth) {
+      var row = rows.get(depth).sort(function (a, b) { return a.pos.x - b.pos.x || compareCardOrder(a, b); });
+      var targets = row.map(function (n, index) {
+        var links = incoming.get(n);
+        // 先延续相邻事件页所在的列，其他卡片靠近其前驱。
+        var pageParents = links.filter(function (link) { return link.edge.kind === 'page'; });
+        if (pageParents.length) {
+          pageParents.sort(function (a, b) {
+            return levels.get(b.from) - levels.get(a.from) || compareCardOrder(a.from, b.from);
+          });
+          return { node: n, x: columns.get(pageParents[0].from), samePageChain: true };
+        }
+        var parents = new Set(links.map(function (link) { return link.from; }));
+        var sum = 0;
+        parents.forEach(function (p) { sum += columns.get(p); });
+        return { node: n, x: parents.size ? Math.round(sum / parents.size) : index, samePageChain: false };
+      });
+      targets.sort(function (a, b) {
+        return b.samePageChain - a.samePageChain || a.x - b.x || compareCardOrder(a.node, b.node);
+      });
+      var occupied = new Set();
+      targets.forEach(function (target) {
+        var offset = 0;
+        while (occupied.has(target.x + offset) && occupied.has(target.x - offset)) offset++;
+        var x = occupied.has(target.x + offset) ? target.x - offset : target.x + offset;
+        columns.set(target.node, x);
+        occupied.add(x);
+      });
+    });
+    return { rows: rows, columns: columns, depths: depths };
+  }
+
+  function tightenColumns(rows, columns, neighbors, depths) {
+    var maxSpan = 0;
+    columns.forEach(function (x, n) {
+      neighbors.get(n).forEach(function (p) { maxSpan = Math.max(maxSpan, Math.abs(columns.get(p) - x)); });
+    });
+    rows.forEach(function (row) {
+      row.sort(function (a, b) { return columns.get(a) - columns.get(b); });
+    });
+    // 先平移整层，再微调单张卡，避免为缩短多条线而拉长最长的线。
+    for (var pass = 0; pass < COLUMN_ADJUSTMENT_PASSES; pass++) {
+      var reverse = pass % 2 !== 0;
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[reverse ? rows.length - 1 - i : i];
+        var shifts = [], minShift = -Infinity, maxShift = Infinity;
+        row.forEach(function (n) {
+          var x = columns.get(n);
+          neighbors.get(n).forEach(function (p) {
+            if (depths.get(p) === depths.get(n)) return;
+            var delta = columns.get(p) - x;
+            shifts.push(delta);
+            minShift = Math.max(minShift, delta - maxSpan);
+            maxShift = Math.min(maxShift, delta + maxSpan);
+          });
+        });
+        var shift = shifts.length ? Math.max(minShift, Math.min(maxShift, nearestMedian(shifts, 0))) : 0;
+        row.forEach(function (n) { columns.set(n, columns.get(n) + shift); });
+
+        for (var j = 0; j < row.length; j++) {
+          var index = reverse ? row.length - 1 - j : j;
+          var n = row[index], targets = [];
+          if (!neighbors.get(n).size) continue;
+          var min = index > 0 ? columns.get(row[index - 1]) + 1 : -Infinity;
+          var max = index + 1 < row.length ? columns.get(row[index + 1]) - 1 : Infinity;
+          neighbors.get(n).forEach(function (p) {
+            var x = columns.get(p);
+            targets.push(x);
+            min = Math.max(min, x - maxSpan);
+            max = Math.min(max, x + maxSpan);
+          });
+          var desired = nearestMedian(targets, columns.get(n));
+          columns.set(n, Math.max(min, Math.min(max, desired)));
+        }
+      }
+    }
+  }
+
+  function nearestMedian(values, current) {
+    values.sort(function (a, b) { return a - b; });
+    var middle = Math.floor(values.length / 2);
+    var low = values[middle - (values.length % 2 ? 0 : 1)];
+    return Math.max(low, Math.min(values[middle], current));
   }
 
   // 拖动过的节点用保存的偏移（重复节点跟着它的代表走）
@@ -419,7 +1042,8 @@
       if (savedPattern === 'hidden' || custom.visible === false) style.pattern = 'hidden';
       types[kind] = style;
     });
-    return { types: types, trunkOnly: saved.trunkOnly === true };
+    return { types: types, trunkOnly: saved.trunkOnly === true,
+      shape: saved.shape === 'polyline' ? 'polyline' : 'curve' };
   }
 
   function setEdgePanel(open) {
@@ -433,6 +1057,7 @@
   }
 
   function buildEdgeSettings() {
+    $('#edge-shape').value = edgeSettings.shape;
     $('#trunk-only').checked = !!edgeSettings.trunkOnly;
     var kinds = new Set(state.cardEdges.map(function (link) { return link.styleKind; }));
     var rows = $('#edge-style-rows');
@@ -477,13 +1102,17 @@
   }
 
   $('#edges-toggle').onclick = function () { setEdgePanel($('#edge-settings').hidden); };
+  $('#edge-shape').onchange = function () {
+    edgeSettings.shape = this.value;
+    saveEdgeSettings();
+  };
   $('#trunk-only').onchange = function () {
     edgeSettings.trunkOnly = this.checked;
     saveEdgeSettings();
   };
   $('#edge-reset').onclick = function () {
     try { localStorage.removeItem(EDGE_SETTINGS_KEY); } catch (e) {}
-    edgeSettings = { types: {} };
+    edgeSettings = { types: {}, shape: 'curve', trunkOnly: false };
     Object.keys(EDGE_TYPES).forEach(function (kind) { edgeSettings.types[kind] = defaultEdgeStyle(kind); });
     buildEdgeSettings();
     renderEdges();
@@ -696,10 +1325,12 @@
     var x1 = sx(a), y1 = sy(a) - nh(a) / 2;
     var x2 = sx(b), y2 = sy(b) + nh(b) / 2;
     var straight = Math.abs(x1 - x2) < 2;
-    var bend = straight ? 0 : (Math.abs(y2 - y1) || 1) * 0.55;
+    var polyline = edgeSettings.shape === 'polyline';
+    var bend = straight || polyline ? 0 : (Math.abs(y2 - y1) || 1) * 0.55;
     var start = 'M' + x1 + ',' + y1;
     var end = x2 + ',' + y2;
     path.setAttribute('d', straight ? start + ' L' + end :
+      polyline ? start + ' V' + ((y1 + y2) / 2) + ' H' + x2 + ' V' + y2 :
       start + ' C' + x1 + ',' + (y1 - bend) + ' ' + x2 + ',' + (y2 + bend) + ' ' + end);
     path.canvasPath = null;
     // 使用控制点包围盒，保留端点在屏幕外但穿过视口的连线。
@@ -707,7 +1338,6 @@
       Math.max(x1, x2), Math.max(y1, y2 + bend)];
   }
 
-  // 拖动节点：位置存在 localStorage，按 gameId 分开
   // 按自动布局生成版本号。只在重排时计算，不计入手动偏移和视角。
   function computeLayoutVersion() {
     var hash = 2166136261;
@@ -724,10 +1354,52 @@
   function layoutStorageId() { return LAYOUTS[state.layoutMode].storageId; }
   function posKey() { return 'stage.pos.' + layoutStorageId() + '.' + (state.gameId || 'x'); }
 
-  function saveMoved() {
-    try {
-      localStorage.setItem(posKey(), JSON.stringify(state.moved || {}));
-    } catch (e) {}
+  function restorePositions() {
+    var local;
+    try { local = JSON.parse(localStorage.getItem(posKey())); } catch (e) {}
+    var saved = (state.graph.savedPositions || {})[state.layoutMode];
+    if (local && (!saved || local.time > saved.time)) saved = local;
+    if (!saved) return;
+    if (!saved.time) {
+      // 旧版只有偏移量。首次读取后固定当前底图。
+      if (Object.keys(saved).length) {
+        state.moved = saved;
+        saveMoved();
+      }
+      return;
+    }
+    if (!saved.base) return;
+    state.moved = Object.assign({}, saved.moved);
+    var added = false;
+    state.vis.forEach(function (n) {
+      var xy = saved.base[n.id];
+      if (xy && Number.isFinite(xy[0]) && Number.isFinite(xy[1])) {
+        state.cardPositions.set(n.id, { x: xy[0] / XGAP, depth: xy[1] / YGAP });
+      } else added = true;
+    });
+    if (added) saveMoved();
+  }
+
+  function saveMoved(reset) {
+    var all = state.graph.savedPositions || (state.graph.savedPositions = {});
+    var mode = state.layoutMode;
+    // 重置也保留时间戳，防止较早的拖动请求晚到后恢复旧坐标。
+    var snapshot = { time: Math.max(Date.now(), ((all[mode] || {}).time || 0) + 1) };
+    if (!reset) {
+      snapshot.base = {};
+      snapshot.moved = Object.assign({}, state.moved);
+      state.cardPositions.forEach(function (pos, id) {
+        snapshot.base[id] = [pos.x * XGAP, pos.depth * YGAP];
+      });
+    }
+    all[mode] = snapshot;
+    try { localStorage.setItem(posKey(), JSON.stringify(snapshot)); } catch (e) {}
+    fetch('/api/positions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gameId: state.gameId, mode: mode, snapshot: snapshot })
+    }).then(function (r) { return r.json(); }).then(function (result) {
+      if (!result.ok) toast('布局未能写入游戏目录');
+    }).catch(function () { toast('布局未能写入游戏目录'); });
   }
 
   function startNodeDrag(n, ev, g) {
@@ -1624,10 +2296,8 @@
     rebuildLayout();
   };
   $('#resetpos').onclick = function () {
-    state.moved = {};
-    saveMoved();
-    render();
-    fit();
+    saveMoved(true);
+    rebuildLayout(true);
   };
   $('#q').oninput = function (e) { state.query = e.target.value.trim(); applyFilter(); };
   $('#q').onkeydown = function (e) {

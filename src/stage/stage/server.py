@@ -683,6 +683,40 @@ def save_view(view, layout: str = "default") -> bool:
         return False
 
 
+def read_positions(game: dict | None) -> dict:
+    if not game:
+        return {}
+    try:
+        data = json.loads((stage_dir(game["www"]) / "positions.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_positions(body: dict) -> bool:
+    with State.lock:
+        game = State.game
+        mode, snapshot = body.get("mode"), body.get("snapshot")
+        if not game or body.get("gameId") != game["id"] or mode not in ("default", "simplified", "page-first"):
+            return False
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("time"), int):
+            return False
+        data = read_positions(game)
+        old = data.get(mode)
+        if isinstance(old, dict) and isinstance(old.get("time"), int) and old["time"] > snapshot["time"]:
+            return True
+        data[mode] = snapshot
+        path = stage_dir(game["www"]) / "positions.json"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+            temp.replace(path)
+            return True
+        except OSError:
+            return False
+
+
 def read_conditions(game: dict | None) -> dict:
     if not game:
         return {}
@@ -1065,6 +1099,7 @@ class Handler(SimpleHTTPRequestHandler):
                 graph = State.graph or {"nodes": [], "edges": [], "game": {}}
                 if parse_qs(urlparse(self.path).query).get("view") == ["cards"]:
                     graph = _indexed_graph(graph, cards=True)
+                    graph["savedPositions"] = read_positions(State.game)
                 return self._json({**graph, **display_layout(graph), "stateParents": node_parents(graph),
                                    "conditions": read_conditions(State.game)})
             if path == "/api/ping":
@@ -1222,6 +1257,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json({"ok": True, "items": recent_prune()})
             if path == "/api/condition":
                 return self._json({"ok": save_condition(self._body_json())})
+            if path == "/api/positions":
+                return self._json({"ok": save_positions(self._body_json())})
             if path == "/api/view":
                 body = self._body_json()
                 layout = parse_qs(urlparse(self.path).query).get("layout", ["default"])[0]
