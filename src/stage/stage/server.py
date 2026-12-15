@@ -875,13 +875,18 @@ def _read_bundle(path: Path, gid: str) -> dict | None:
 
 def _indexed_graph(graph: dict, *, cards=False) -> dict:
     """缓存和首屏共用对白索引。回放接口继续使用完整节点。"""
-    nodes, pool, buckets = [], [], {}
+    nodes, pool, buckets, by_identity = [], [], {}, {}
     for node in graph.get("nodes", []):
         src = node.get("source", {})
         if cards:
             src = {k: v for k, v in src.items() if k not in ("segment", "staticSteps", "commonPictures")}
         indices = []
         for line in node.get("lines", []):
+            # 缓存恢复后各分支共享同一对白对象，省去重复构造键和比较图片。
+            index = by_identity.get(id(line))
+            if index is not None:
+                indices.append(index)
+                continue
             # 先按常用字段分桶，再比较完整内容，保留同文不同画面和分支。
             key = (line.get("cmd"), tuple(line.get("t", ())), tuple(line.get("calls", ())))
             bucket = buckets.setdefault(key, [])
@@ -892,6 +897,7 @@ def _indexed_graph(graph: dict, *, cards=False) -> dict:
                 i = len(pool)
                 pool.append(line)
                 bucket.append(i)
+            by_identity[id(line)] = i
             indices.append(i)
         nodes.append({**node, "source": src, "lines": indices})
     if cards:

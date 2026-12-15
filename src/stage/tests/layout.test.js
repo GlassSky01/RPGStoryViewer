@@ -25,6 +25,45 @@ test('global compaction removes only empty columns and preserves wide choice tre
   assert.equal(context.compactEmptyColumns([]), 0);
 });
 
+test('dense graphs bound crossing comparisons without changing small graphs', () => {
+  const context = vm.createContext({ state: { vis: [], cardEdges: [], graph: {} } });
+  layout.runInContext(context);
+  const lines = Array.from({ length: 7632 }, (_, i) => [i, 0, -i, 1]);
+  assert.equal(context.crossingCount(lines.slice(0, 10)), 45);
+  assert.equal(context.crossingCount(lines), 384 * 383 / 2);
+  assert.equal(lines.length, 7632);
+});
+
+test('large graph mounts only readable cards near the viewport and detaches them on zoom out', () => {
+  const visible = new Set();
+  const graphCards = Array.from({ length: 3000 }, (_, i) => ({
+    graphBounds: [i * 210, 0, i * 210 + 158, 52],
+    remove() { visible.delete(this); },
+    loadDetails() { this.loaded = true; }
+  }));
+  const view = { x: 0, y: 0, k: 0.01 };
+  const context = vm.createContext({
+    state: { view }, graphCards, mountedCards: new Set(), largeGraph: true,
+    graphwrap: { clientWidth: 800, clientHeight: 600 }, graphMoving: false,
+    cardLayer: { appendChild(g) { visible.add(g); } },
+    root: { getAttribute() {}, setAttribute() {}, classList: { toggle() {} } },
+    edgeCanvas: {}, drawMovingEdges() {}, OVERVIEW_SCALE: 0.2
+  });
+  vm.runInContext(src.slice(src.indexOf('  function intersects('), src.indexOf('  function renderEdgeRaster')) +
+    src.slice(src.indexOf('  function drawGraphFrame'), src.indexOf('  function scheduleGraphFrame')), context);
+  context.drawGraphFrame();
+  assert.equal(visible.size, 0);
+  view.k = 1;
+  context.drawGraphFrame();
+  assert(graphCards[0].loaded && visible.size < 10);
+  view.x = -21000;
+  context.drawGraphFrame();
+  assert(!visible.has(graphCards[0]) && visible.has(graphCards[100]));
+  view.k = 0.01;
+  context.drawGraphFrame();
+  assert.equal(visible.size, 0);
+});
+
 function arrange(edges, mode = 'default', inspect) {
   const nodes = new Map();
   function node(id) {
