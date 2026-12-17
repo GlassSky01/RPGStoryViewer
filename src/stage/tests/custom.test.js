@@ -48,6 +48,14 @@ test('source search includes merged locations and ranks exact ids first', () => 
   assert.equal(ids('').length, 4);
 });
 
+test('picker shows the matching dialogue even when it is not the first line', () => {
+  const node = {lines: [{t:['初见']}, {t:['0123456789', 'TaR', 'get', ' 后文']}]};
+  assert.equal(custom.sourceExcerpt(node, 'target'), '…23456789TaRget 后文');
+  assert.equal(custom.sourceExcerpt(node, 'id-only'), '初见');
+  assert.equal(custom.sourceExcerpt({...node, firstText:'摘要'}, ''), '摘要');
+  assert.equal(custom.sourceExcerpt({lines:[]}, ''), '无对白');
+});
+
 test('one labelled arrow per transition, including reverse, repeated and self edges', () => {
   const list = ['a','b','a','a','a','b','a','b'];
   const edges = custom.routes(list);

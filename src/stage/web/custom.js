@@ -66,6 +66,17 @@
     return exact.concat(prefix, rest);
   }
 
+  function sourceExcerpt(node, query) {
+    const first = node.firstText || (node.lines?.[0]?.t || []).join('');
+    if (!query) return first || '无对白';
+    for (const line of node.lines || []) {
+      const text = (line.t || []).join('');
+      const pos = text.toLowerCase().indexOf(query);
+      if (pos >= 0) return pos > 8 ? '…' + text.slice(pos - 8) : text;
+    }
+    return first || '无对白';
+  }
+
   // 往返和重复播放共用一组曲线通道，每一段都有自己的箭头和起点序号。
   function routes(playlist) {
     const pairs = new Map(), result = [];
@@ -255,12 +266,14 @@
 
   function mount(host) {
     const $ = id => document.getElementById(id);
-    const chooser = $('board-switch'), form = $('board-dialog'), picker = $('source-dialog');
+    const chooser = $('board-switch'), form = $('board-dialog'), picker = $('source-browser');
     const name = $('board-name'), target = $('board-target'), list = $('queue-items');
     const sourceList = $('source-items'), pageSize = 50;
     let data = {graphs:[]}, source, store, active = null, action = '', fromSelection, removing;
     let adding = false, playing = -1, paused = false, completed = '', advancing = false;
-    let page = 0, rows = [], selected = new Set(), present = new Set();
+    let picking = false, selectedOnly = null, sourceFilter = 'all', searchTabs = {};
+    let page = 0, rows = [], present = new Set();
+    const selected = new Set();
     let open = true, leaving = false;
 
     function element(tag, cls, text) {
@@ -326,7 +339,7 @@
 
     function reset(gameId, doc, index) {
       if (form.open) form.close();
-      if (picker.open) picker.close();
+      if (picking) clearPicker();
       source = index;
       active = null;
       data = doc || {time:0, graphs:[]};
@@ -467,89 +480,246 @@
       store.save();
     };
 
-    // 原图的合并卡分解成实际节点来选，搜索与翻页不清空选择。
-    function pickerStatus() {
-      const boxes = sourceList.querySelectorAll('input:enabled');
-      const checked = sourceList.querySelectorAll('input:enabled:checked').length;
-      $('source-all').disabled = !boxes.length;
-      $('source-all').checked = checked > 0 && checked === boxes.length;
-      $('source-all').indeterminate = checked > 0 && checked < boxes.length;
-      $('source-selected').textContent = '已选 ' + selected.size + ' 个';
-      $('source-confirm').disabled = $('source-clear').disabled = !selected.size;
+    // 查看、预选和提交是三个独立动作。合并卡按当前地点的实际 ID 记录。
+    function pickStatus(id) {
+      if (present.has(id)) return 'in-board';
+      return selected.has(id) ? 'picked' : '';
     }
-    function pickerPage() {
+
+    function previewAction() {
+      const id = host.current(), status = pickStatus(id), btn = $('source-current');
+      btn.disabled = !id || status === 'in-board';
+      btn.setAttribute('aria-pressed', String(status === 'picked'));
+      btn.querySelector('use').setAttribute('href', status ? '#i-check' : '#i-plus');
+      btn.querySelector('span').textContent = status === 'in-board' ? '已在图中' : status ? '已选 · 取消' : '选中此节点';
+      btn.title = id || '';
+    }
+
+    function pickerStatus() {
+      let available = 0, checked = 0;
+      for (const row of sourceList.querySelectorAll('.source-row')) {
+        const id = row.dataset.id, status = pickStatus(id);
+        const box = row.querySelector('input');
+        box.checked = status === 'picked';
+        if (!box.disabled) ++available;
+        if (box.checked) ++checked;
+        row.querySelector('em').textContent = box.disabled ? '已在图中' : box.checked ? '已选' : '';
+        row.classList.toggle('current', id === host.current());
+      }
+      $('source-all').disabled = !available;
+      $('source-all').checked = checked > 0 && checked === available;
+      $('source-all').indeterminate = checked > 0 && checked < available;
+      $('source-count').textContent = selected.size;
+      $('source-count').classList.toggle('filled', !!selected.size);
+      $('source-confirm').textContent = selected.size ? '添加 ' + selected.size + ' 个节点' : '添加到图中';
+      $('source-confirm').disabled = $('source-clear').disabled = !selected.size;
+      previewAction();
+    }
+
+    function highlightText(result, text, query) {
+      const at = query ? text.toLowerCase().indexOf(query) : -1;
+      if (at < 0) result.textContent = text;
+      else result.replaceChildren(text.slice(0, at), element('mark', '', text.slice(at, at + query.length)), text.slice(at + query.length));
+      return result;
+    }
+
+    // 只定位到剧本里的命中行，不改变游戏进度。点这一句仍走播放器原有的跳转逻辑。
+    function matchDialogue(reveal) {
+      if (!host.current()) return;
+      const query = $('source-q').value.trim().toLowerCase(), box = $('text');
+      if (!query && !box.querySelector('.source-dialogue mark')) return;
+      let first;
+      for (const line of box.querySelectorAll('.source-dialogue')) {
+        const text = line.textContent;
+        if (query && text.toLowerCase().replace(/\n/g, '').includes(query)) {
+          highlightText(line, text, query);
+          // 搜索索引拼接了同一句中的多行。跨行命中时保留原有换行并标出整句。
+          if (!line.childElementCount) line.replaceChildren(element('mark', '', text));
+          if (!first) first = line;
+        } else if (line.childElementCount) line.textContent = text;
+      }
+      if (reveal && first) first.scrollIntoView({block:'nearest'});
+    }
+
+    function pickerPage(keepScroll = false) {
       const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+      page = Math.min(page, pages - 1);
+      const top = keepScroll ? sourceList.scrollTop : 0;
+      const query = $('source-q').value.trim().toLowerCase();
       $('source-page').textContent = (page + 1) + ' / ' + pages;
       $('source-total').textContent = rows.length + ' 个结果';
       $('source-prev').disabled = page === 0;
       $('source-next').disabled = page + 1 >= pages;
       const fragment = document.createDocumentFragment();
       for (const {node} of rows.slice(page * pageSize, (page + 1) * pageSize)) {
-        const row = element('label', 'source-row');
+        const row = element('div', 'source-row');
+        row.dataset.id = node.id;
         const input = element('input');
         input.type = 'checkbox';
         input.value = node.id;
         input.disabled = present.has(node.id);
-        input.checked = selected.has(node.id);
-        const copy = element('span', 'source-copy');
-        copy.append(element('strong', '', node.title || node.id), element('small', '', node.firstText || '无对白'));
-        const id = element('span', 'source-id', node.id);
-        if (input.disabled) id.append(element('small', '', '已在图中'));
-        row.append(input, copy, id);
-        row.title = [node.title, node.id, node.firstText].filter(Boolean).join('\n');
+        input.setAttribute('aria-label', '选择 ' + node.id);
+        const copy = element('button', 'source-copy');
+        const excerpt = sourceExcerpt(node, query);
+        copy.title = ['在初始图预览 ' + node.id, node.title, excerpt].filter(Boolean).join('\n');
+        const id = element('span', 'source-id');
+        id.append(highlightText(element('span'), node.id, query), element('em'));
+        copy.append(highlightText(element('strong'), node.title || node.id, query), highlightText(element('small'), excerpt, query), id);
+        row.append(input, copy);
         fragment.append(row);
       }
-      if (!rows.length) fragment.append(element('p', '', '没有匹配的节点'));
+      if (!rows.length) fragment.append(element('p', '', selectedOnly && !selected.size ? '还没有选中节点' : '没有匹配的节点'));
       sourceList.replaceChildren(fragment);
-      sourceList.scrollTop = 0;
+      sourceList.scrollTop = top;
       pickerStatus();
     }
-    sourceList.onchange = e => {
-      const box = e.target;
-      if (box.checked) selected.add(box.value);
-      else selected.delete(box.value);
-      pickerStatus();
-    };
-    $('source-all').onchange = e => {
-      sourceList.querySelectorAll('input:enabled').forEach(box => {
-        box.checked = e.target.checked;
-        if (box.checked) selected.add(box.value);
-        else selected.delete(box.value);
-      });
-      pickerStatus();
-    };
-    $('source-q').oninput = e => {
-      rows = matches(source, e.target.value);
-      page = 0;
-      pickerPage();
-    };
-    $('source-prev').onclick = () => { --page; pickerPage(); };
-    $('source-next').onclick = () => { ++page; pickerPage(); };
-    $('source-clear').onclick = () => { selected.clear(); pickerPage(); };
-    $('source-cancel').onclick = () => picker.close();
-    $('source-confirm').onclick = () => {
-      const ids = addNodes(active, selected);
-      picker.close();
-      show(active, ids);
-      store.save();
-    };
-    $('board-add').onclick = $('board-first').onclick = () => {
-      present = new Set(active.nodes);
-      selected.clear();
-      $('source-q').value = '';
-      page = 0;
-      rows = source.rows;
-      pickerPage();
-      picker.showModal();
-      $('source-q').focus();
-    };
-    picker.onclose = () => {
-      if (picker.open) return;
+
+    function filterSource(filter = sourceFilter, keep = false) {
+      sourceFilter = filter;
+      if (!keep) page = 0;
+      const query = $('source-q').value;
+      rows = matches(source, query);
+      if (sourceFilter === 'scene') rows = rows.filter(r => r.node.kind === 'scene');
+      if (sourceFilter === 'branch') rows = rows.filter(r => source.branches.has(r.node.id));
+      if (selectedOnly) rows = rows.filter(r => selected.has(r.node.id));
+      // 列表和图共享同一批搜索命中。任一地点匹配时高亮对应的合并卡。
+      const ids = rows === source.rows ? null : new Set(rows.map(r => r.node.rep || r.node.id));
+      const term = query.trim().toLowerCase();
+      const hit = term && rows.length && (rows.length === 1 || rows[0].id === term) ? rows[0].node : null;
+      host.filterSource(filter, ids, hit);
+      pickerPage(keep);
+      matchDialogue(false);
+    }
+
+    function pickNodes(ids, how = 'toggle') {
+      if (!picking) return;
+      const changed = [];
+      for (const id of ids) {
+        if (!id || present.has(id) || !host.lookup(id)) continue;
+        const checked = how === 'toggle' ? !selected.has(id) : how === 'add';
+        if (checked === selected.has(id)) continue;
+        if (checked) selected.add(id);
+        else selected.delete(id);
+        changed.push(id);
+      }
+      if (!changed.length) return;
+      host.markSource(changed);
+      if (selectedOnly) filterSource(sourceFilter, true);
+      else pickerStatus();
+    }
+
+    function sourcePreview(id) {
+      if (!picking) return;
+      previewAction();
+      if (id) matchDialogue(true);
+      if (id && innerWidth <= 920) togglePicker(false);
+      if (id && !picker.hidden) {
+        const index = rows.findIndex(r => r.node.id === id);
+        if (index >= 0 && Math.floor(index / pageSize) !== page) {
+          page = Math.floor(index / pageSize);
+          pickerPage();
+        }
+      }
+      for (const row of sourceList.querySelectorAll('.source-row')) {
+        const current = row.dataset.id === id;
+        row.classList.toggle('current', current);
+        if (current && !picker.hidden) row.scrollIntoView({block:'nearest'});
+      }
+    }
+
+    function togglePicker(visible) {
+      picker.hidden = !visible;
+      $('source-toggle').setAttribute('aria-expanded', String(visible));
+    }
+
+    function sourceTab(value) {
+      if (selectedOnly === value) return;
+      const q = $('source-q');
+      if (selectedOnly !== null) {
+        searchTabs[selectedOnly] = { query:q.value, filter:sourceFilter, page, top:sourceList.scrollTop };
+      }
+      selectedOnly = value;
+      $('source-browse').setAttribute('aria-pressed', String(!value));
+      $('source-selected').setAttribute('aria-pressed', String(value));
+      const previous = searchTabs[value] || { query:'', filter:'all', page:0, top:0 };
+      q.value = previous.query;
+      q.placeholder = value ? '在待添加节点中搜索' : '搜索标题、台词或节点 ID';
+      page = previous.page;
+      filterSource(previous.filter, true);
+      sourceList.scrollTop = previous.top;
+    }
+
+    function clearPicker() {
+      picking = false;
+      document.body.classList.remove('picking');
+      selectedOnly = null;
+      searchTabs = {};
       rows = [];
       sourceList.replaceChildren();
       selected.clear();
       present.clear();
+    }
+
+    function finishPicker(commit) {
+      if (!picking) return;
+      const ids = commit ? addNodes(active, selected) : [];
+      clearPicker();
+      document.body.classList.add('custom');
+      const empty = !active.nodes.length;
+      $('board-empty').hidden = !empty;
+      $('board-guide').hidden = $('board-grid').disabled = empty;
+      host.endPicker(active, ids);
+      selection();
+      updateQueue();
+      if (ids.length) store.save();
+      $('board-add').focus({preventScroll:true});
+    }
+
+    $('board-add').onclick = $('board-first').onclick = () => {
+      if (!active || picking || !host.canBrowse()) return;
+      stop();
+      if (adding) mode(false);
+      picking = true;
+      present = new Set(active.nodes);
+      $('source-target').textContent = $('source-target').title = active.name;
+      document.body.classList.remove('custom');
+      document.body.classList.add('picking');
+      $('board-empty').hidden = true;
+      togglePicker(innerWidth > 920);
+      host.beginPicker();
+      sourceTab(false);
+      if (!picker.hidden) $('source-q').focus({preventScroll:true});
     };
+    matchMedia('(max-width:920px)').addEventListener('change', e => {
+      if (picking) togglePicker(!e.matches);
+    });
+    $('source-toggle').onclick = () => {
+      togglePicker(picker.hidden);
+      if (!picker.hidden) $('source-q').focus();
+    };
+    $('source-browse').onclick = () => sourceTab(false);
+    $('source-selected').onclick = () => sourceTab(true);
+    $('source-q').oninput = () => filterSource();
+    $('source-q').onkeydown = e => {
+      if (e.key === 'Enter' && !e.isComposing && rows.length) {
+        e.preventDefault();
+        host.preview(rows[0].node.id);
+      }
+    };
+    $('source-current').onclick = () => pickNodes([host.current()]);
+    sourceList.onclick = e => {
+      const copy = e.target.closest('.source-copy');
+      if (copy) host.preview(copy.parentElement.dataset.id);
+    };
+    sourceList.onchange = e => pickNodes([e.target.value], e.target.checked ? 'add' : 'remove');
+    $('source-all').onchange = e => {
+      pickNodes(rows.slice(page * pageSize, (page + 1) * pageSize).map(r => r.node.id), e.target.checked ? 'add' : 'remove');
+    };
+    $('source-prev').onclick = () => { --page; pickerPage(); };
+    $('source-next').onclick = () => { ++page; pickerPage(); };
+    $('source-clear').onclick = () => pickNodes([...selected], 'remove');
+    $('source-cancel').onclick = () => finishPicker(false);
+    $('source-confirm').onclick = () => finishPicker(true);
 
     function queueRow(id, index) {
       const n = host.lookup(id);
@@ -645,7 +815,18 @@
     $('queue-add').onclick = () => mode(!adding);
     $('queue-done').onclick = () => mode(false);
     document.addEventListener('keydown', e => {
-      if (form.open || picker.open || !active || e.defaultPrevented || e.target.matches('input,select,textarea')) return;
+      if (form.open || !active || e.defaultPrevented || e.isComposing) return;
+      if (picking) {
+        if (e.key === 'Escape' && !$('bgveil').classList.contains('show') &&
+            !document.body.classList.contains('graph-dragging') && !e.target.matches('select,textarea') &&
+            !(e.target === $('source-q') && e.target.value)) {
+          e.preventDefault();
+          if (host.current()) host.close();
+          else finishPicker(false);
+        }
+        return;
+      }
+      if (e.target.matches('input,select,textarea')) return;
       if (e.key === 'Escape') {
         if ($('board-options').open) $('board-options').open = false;
         else if (adding) mode(false);
@@ -780,6 +961,7 @@
 
     return {
       reset, lock, selection, append, advance, stop, pause, mayLeave,
+      pickStatus, pickNodes, sourcePreview, filterSource,
       get adding() { return adding; },
       get index() { return playing; },
       get nextId() { return playing >= 0 ? active.playlist[playing + 1] : null; },
@@ -787,7 +969,7 @@
     };
   }
 
-  const api = { CARD_HEIGHT, emptyGraph, addNodes, removeNodes, moveItem, layout, matches, routes, geometry, labelPlacer,
+  const api = { CARD_HEIGHT, emptyGraph, addNodes, removeNodes, moveItem, layout, matches, sourceExcerpt, routes, geometry, labelPlacer,
     createArrow, positionArrow, drawArrow, storage, mount };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else window.StageCustom = api;

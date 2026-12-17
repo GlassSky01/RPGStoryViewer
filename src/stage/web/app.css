@@ -144,25 +144,77 @@ dialog h2 {font-size:16px}
 #board-note {margin:12px 0; color:var(--quiet); overflow-wrap:anywhere}
 .dialog-foot {justify-content:flex-end; padding-top:14px}
 .dialog-foot button {padding:7px 16px; font-size:13px}
-#source-dialog[open] {display:flex; flex-direction:column; width:min(620px,95vw); height:min(680px,90dvh); overflow:hidden}
-#source-dialog .search-box {margin:14px 0 9px}
-#source-q {height:36px; font-size:13px; width:100%}
-.source-tools {padding:0 4px 10px; color:var(--quiet); flex-wrap:wrap; font-size:12px}
-.source-tools label, .source-row {display:flex; gap:8px; align-items:center; cursor:pointer}
-#source-dialog input[type=checkbox] {margin:0; width:15px; height:15px; flex:none; accent-color:#498bf5}
-#source-total {margin-right:auto}
-#source-page {font-variant-numeric:tabular-nums}
-#source-items {overflow:auto; flex:1; overscroll-behavior:contain; border-block:1px solid var(--line); scrollbar-width:thin}
-.source-row {padding:9px 6px 9px 4px; border-bottom:1px solid #252c39; gap:10px}
+/* 从初始图选取节点。共享原图画布和预览面板，选择栏可以单独收起。 */
+body:not(.picking) .source-only, .picking :is(#board-tools,#board-save,#layout-mode,#resetpos,.edge-tools),
+.picking .tabs>.search-box {display:none!important}
+.source-heading {min-width:0; font-size:13px}
+.source-heading>.ico, .source-heading>span {color:var(--quiet); white-space:nowrap}
+.source-heading strong {white-space:nowrap}
+#source-toggle {margin-right:6px}
+#source-toggle[aria-expanded=true] span {display:none}
+#source-toggle[aria-expanded=true] {border-color:#446595; background:#213654; color:#b7d6ff}
+#source-target {color:#9dc7ff; max-width:22vw; text-overflow:ellipsis; overflow:hidden}
+.source-actions {margin-left:6px; padding-left:12px; border-left:1px solid var(--line)}
+#source-confirm {min-width:116px; font-variant-numeric:tabular-nums}
+.picking {--source-width:clamp(264px,21vw,336px)}
+#source-browser {display:flex; flex-direction:column; flex:none; background:#151920; width:var(--source-width);
+                 border-right:1px solid var(--line); padding:12px 12px 0; min-height:0}
+.source-header {border-radius:8px; background:#0e1117; padding:3px; gap:3px; margin-bottom:12px}
+.source-header button {flex:1; border:1px solid transparent; background:transparent; color:var(--quiet); height:32px; padding:3px 7px}
+.source-header button[aria-pressed=true] {background:#253857; border-color:#35527d; color:#d7e8ff; font-weight:600}
+#source-count {font-variant-numeric:tabular-nums; background:#354864; color:#d2e6ff; border-radius:9px; padding:0 6px; margin-left:3px}
+#source-count.filled {background:#226349; color:#c4ffe2}
+#source-q {height:34px; font-size:12px; width:100%}
+.source-tools {min-height:42px; color:var(--quiet); font-size:11.5px; padding:0 2px; gap:9px}
+.source-tools label, .source-row {display:flex; gap:7px; align-items:center}
+.source-tools label {cursor:pointer}
+#source-browser input[type=checkbox] {margin:0; width:15px; height:15px; flex:none; accent-color:#379e78; cursor:pointer}
+#source-browser input:disabled {cursor:default}
+#source-total {flex:1; font-variant-numeric:tabular-nums; color:#8e9db5}
+#source-clear {padding:4px; font-size:11.5px}
+#source-items {overflow:auto; flex:1; margin:0 -6px; overscroll-behavior:contain; border-block:1px solid var(--line);
+               scrollbar-width:thin; scrollbar-color:#394357 transparent}
+.source-row {padding:0 6px; border-bottom:1px solid #252c39; gap:10px; border-left:2px solid transparent}
 .source-row:hover {background:#202a39}
-.source-row:has(input:checked) {background:#1d324e}
-.source-row:has(input:disabled) {opacity:.6; cursor:default}
-.source-row .source-copy {flex:1}
-.source-row .source-id {font:12px Consolas,monospace; color:#a6c8f4; max-width:42%; overflow-wrap:anywhere}
-.source-row .source-id small {display:block; text-align:right; font:11px system-ui; color:var(--ok)}
-#source-items p {text-align:center; padding:24px 0; color:var(--quiet)}
-#source-clear {margin-right:auto; padding-left:6px}
-#source-selected {color:#a6c8f4; margin-right:6px}
+.source-row:has(input:checked) {background:#172d29; border-left-color:#48b38a}
+#source-items .source-row.current {background:#1d324e; border-left-color:#6daaff}
+button.source-copy {flex:1; text-align:left; border:0; padding:9px 0; border-radius:0; background:transparent}
+button.source-copy:not(:disabled):hover {background:transparent}
+.source-copy strong {font-size:12.5px; color:#e5ebf7}
+.source-copy small {font-size:11.5px; margin:3px 0; color:#aab4c6}
+.source-copy mark, .source-dialogue mark {color:#ffe1a6; background:#58412c; border-radius:2px}
+.source-copy .source-id {display:flex; justify-content:space-between; gap:6px; align-items:center; color:#90b3df; font:11px/16px Consolas,monospace}
+.source-id span {text-overflow:ellipsis; white-space:nowrap; overflow:hidden}
+.source-id em {font:11px system-ui,sans-serif; color:#97a6bb}
+.source-row:has(input:checked) .source-id em {color:#68d6a9}
+#source-items p {text-align:center; padding:24px 0; font-size:12px; color:var(--quiet)}
+.source-pages {display:flex; align-items:center; padding:12px 0; gap:4px; justify-content:space-between}
+#source-page {font:12px system-ui; font-variant-numeric:tabular-nums; color:#b0c2dc}
+#source-guide {position:absolute; left:0; right:0; bottom:12px; width:max-content; max-width:95%; margin:auto;
+  background:#181d27e8; color:#b6c3d8; border:1px solid #30394b; font-size:11.5px; text-align:center;
+  border-radius:8px; padding:6px 11px; pointer-events:none}
+.picking .phead {display:flow-root}
+.picking #panel {max-width:calc(100% - 280px)}
+@media(min-width:921px) {
+  .picking #source-browser:not([hidden]) ~ #panel {max-width:calc(100% - var(--source-width) - clamp(300px,28vw,480px))}
+}
+#source-current {display:flex; align-items:center; justify-content:center; gap:4px; float:right; margin:0 0 5px 10px;
+  background:#1d3454; border:1px solid #416da9; color:#c7e1ff; height:31px}
+#source-current[aria-pressed=true] {background:#1c3d35; color:#8ce6bd; border-color:#357e65}
+#source-current:disabled {opacity:1; color:var(--quiet); background:#212834; border-color:#353f51}
+#source-current:not(:disabled):hover {border-color:currentColor}
+.picking .node.sel {opacity:1}
+.picking .node:hover rect {stroke:var(--blue)}
+.picking .node .nid {fill:#7385a2}
+.picking .node.picked:not(.sel) rect {stroke:#57cb9a; stroke-width:2}
+.picking .node .source-mark circle {fill:#1f304b; stroke:#6b96cf; stroke-width:1.2}
+.picking .node .source-mark path {fill:none; stroke:#cde2ff; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round}
+.picking .node.picked .source-mark circle {fill:#216345; stroke:#6ae6ac}
+.picking .node.in-board .source-mark circle {fill:#252d39; stroke:#8a99b0}
+.picking .node.in-board .source-mark path {stroke:#9facc2}
+.picking .node.in-board .source-mark {cursor:default}
+.picking .node:not(.in-board) .source-mark:hover circle {stroke:#fff; stroke-width:2.2}
+#root.overview .source-mark {display:none}
 @media(max-width:1330px) {
   header .tabs {gap:6px; padding-inline:10px}
   header .tabs button {padding-inline:7px}
@@ -174,6 +226,7 @@ dialog h2 {font-size:16px}
 @media(max-width:1150px) {
   #bar .path {display:none}
   .custom #panel {width:clamp(310px,var(--panel-width,40vw),60vw)}
+  .picking #panel {width:clamp(310px,var(--panel-width,36vw),60vw)}
 }
 @media(max-width:920px) {
   #bar.show {display:none}
@@ -181,6 +234,12 @@ dialog h2 {font-size:16px}
   main {position:relative}
   .titlebar {gap:7px}
   #board-guide {font-size:11px}
+  .picking #source-browser {position:absolute; inset:0 auto 0 0; z-index:3; box-shadow:4px 0 15px #0006}
+  .picking #panel {max-width:62vw; width:clamp(305px,var(--panel-width,43vw),62vw)}
+  .picking .tabs .sp {display:none}
+  .source-actions {margin-left:auto; border:0; padding:0}
+  .source-heading span {display:none}
+  #source-target {max-width:16vw}
 }
 @media(max-width:660px) {
   .titlebar .meta {display:none}
