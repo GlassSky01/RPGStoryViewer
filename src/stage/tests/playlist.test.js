@@ -63,6 +63,46 @@ test('list autoplay advances the last line, respects pause and waits for scene s
   assert.equal(tick, null);
 });
 
+test('play and stop during loading apply to the last requested scene', async () => {
+  const S = {}, win = {}, starts = [];
+  let entered;
+  const ctx = vm.createContext({
+    S, window:win, previewNow:()=>0, setInterval(){}, clearInterval(){},
+    loadNode:async id=>({id,source:{map:1},lines:[{}]}),
+    enterMap(...args){ entered = args[5]; },
+    hardClearMessage(){}, stopReplay(){}, replay(){},
+    play(on){ S.playing = on; if (on) starts.push(S.node.id); }
+  });
+  vm.runInContext(section('function endGo()', 'function snap()') +
+    section('window.stagePlay =', 'window.stageState ='), ctx);
+  async function finishLoad() {
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(typeof entered, 'function');
+    const start = entered;
+    entered = null;
+    start();
+  }
+  win.stageGo('a', true);
+  win.stagePlay(false);
+  await finishLoad();
+  assert.deepEqual(starts, []);
+  win.stageGo('b', true);
+  win.stageGo('c', true);
+  win.stagePlay(false);
+  await finishLoad();
+  await finishLoad();
+  assert.deepEqual(starts, []);
+  win.stageGo('d', false);
+  win.stagePlay(true);
+  assert.deepEqual(starts, []);
+  await finishLoad();
+  assert.deepEqual(starts, ['d']);
+  win.stageGo('e', true, {playlist:true});
+  win.stageEndPlaylist();
+  await finishLoad();
+  assert.deepEqual(starts, ['d']);
+});
+
 test('end notification waits for the child interpreter, skips unreachable text and fires once', () => {
   let tick, childRunning = true;
   const events = [];

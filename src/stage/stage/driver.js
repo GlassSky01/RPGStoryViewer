@@ -21,6 +21,7 @@
     ff: false,
     done: false,
     playing: false,
+    autoOnReady: false, // 读取节点、切换地图期间仍可切换播放/停止
     paused: false,
     timer: null,
     error: null,
@@ -2479,6 +2480,7 @@
       return;
     }
     S.busy = true;
+    S.autoOnReady = !!autoplay;
     // 连播换地图时保留画布最后一帧，等新场景开始执行再恢复绘制。
     S.holdFrame = !!(S.playlist && preview && preview.playlist && S.node);
     if (S.playing) play(false);
@@ -2586,7 +2588,7 @@
             S.line = -1;
             staticStep(S.route.first);
           } else replay(line0 == null ? 0 : line0);
-          if (autoplay && !S.error && !S.done) play(true);
+          if (S.autoOnReady && !S.pending && !S.error && !S.done) play(true);
           endGo();
         };
         // 不管有没有快照，都先规规矩矩把地图进对——冷启动时地图还是 0，
@@ -3256,10 +3258,16 @@
   window.stageNext = next;
   window.stagePrev = prev;
   window.stageJump = jump;
-  window.stagePlay = play;
+  window.stagePlay = function (on) {
+    // 操作针对最近一次选中的节点。旧场景还没退出时不要启动它的计时器。
+    if (S.pending) S.pending.auto = !!on;
+    else if (S.busy) S.autoOnReady = !!on;
+    else play(on);
+  };
   window.stageEndPlaylist = function () {
     prefetched = null;
     S.playlist = false;
+    S.autoOnReady = false;
     if (S.playing) play(false);
     if (S.pending && S.pending.preview && S.pending.preview.playlist) S.pending = null;
   };
