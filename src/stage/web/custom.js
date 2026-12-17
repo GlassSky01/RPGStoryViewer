@@ -220,15 +220,15 @@
 
   // 串行写入，连续点选期间只再提交一次最新版本。每次切游戏前等待保存。
   function storage(gameId, document, status, send = fetch) {
-    let writing = null, dirty = false, failed = false;
+    let writing = null, dirty = false, failed = false, keepalive = false;
     async function write() {
       while (dirty) {
         dirty = false;
         const body = JSON.stringify({gameId, document});
         try {
+          keepalive = new Blob([body]).size < 60000;
           const reply = await send('/api/custom-graphs', {
-            method:'POST', headers:{'Content-Type':'application/json'}, body,
-            keepalive: new Blob([body]).size < 60000
+            method:'POST', headers:{'Content-Type':'application/json'}, body, keepalive
           });
           failed = !(await reply.json()).ok;
         } catch (_) { failed = true; }
@@ -237,14 +237,20 @@
       status(failed ? 'failed' : 'saved');
       return !failed;
     }
-    function save() {
-      document.time = Math.max(Date.now(), document.time + 1);
+    function submit() {
       dirty = true;
       status('saving');
       if (!writing) writing = Promise.resolve().then(write);
       return writing;
     }
-    return {save, flush: () => writing || (failed ? save() : Promise.resolve(true))};
+    return {
+      save() {
+        document.time = Math.max(Date.now(), document.time + 1);
+        return submit();
+      },
+      flush: () => writing || (failed ? submit() : Promise.resolve(true)),
+      get unsaved() { return dirty || failed || (!!writing && !keepalive); }
+    };
   }
 
   function mount(host) {
@@ -252,10 +258,10 @@
     const chooser = $('board-switch'), form = $('board-dialog'), picker = $('source-dialog');
     const name = $('board-name'), target = $('board-target'), list = $('queue-items');
     const sourceList = $('source-items'), pageSize = 50;
-    let data = {graphs:[]}, source, store, active = null, action = '', fromSelection;
+    let data = {graphs:[]}, source, store, active = null, action = '', fromSelection, removing;
     let adding = false, playing = -1, paused = false, completed = '', advancing = false;
     let page = 0, rows = [], selected = new Set(), present = new Set();
-    let open = true;
+    let open = true, leaving = false;
 
     function element(tag, cls, text) {
       const node = document.createElement(tag);
@@ -299,12 +305,24 @@
       chooser.title = active ? active.name : '初始节点图';
     }
     function saveStatus(status) {
+      leaving = false;
       const label = $('board-save');
       label.textContent = {saving:'保存中…', saved:'已保存', failed:'保存失败，点击重试'}[status] || '';
       label.classList.toggle('failed', status === 'failed');
+      label.disabled = status !== 'failed';
       if (status === 'failed') host.toast('自定义图保存失败，请检查游戏目录是否可写，点击「保存失败」重试。');
     }
     $('board-save').onclick = () => store.flush();
+    window.addEventListener('beforeunload', e => {
+      if (leaving || !store || !store.unsaved) return;
+      e.preventDefault();
+      e.returnValue = true;
+    });
+    async function mayLeave() {
+      if (!store || await store.flush()) return true;
+      leaving = window.confirm('自定义图保存失败。离开会丢失未保存的更改，仍要离开吗？');
+      return leaving;
+    }
 
     function reset(gameId, doc, index) {
       if (form.open) form.close();
@@ -372,7 +390,9 @@
       }
       if (kind === 'delete') note = '将删除「' + active.name + '」及其播放列表。初始节点图不受影响。';
       if (kind === 'remove') {
-        const total = active.playlist.filter(id => host.selection().has(id)).length;
+        // 确认框打开期间可能已经播到下一节点，移除范围按打开时的选区确定。
+        removing = new Set(host.selection());
+        const total = active.playlist.filter(id => removing.has(id)).length;
         note = '将从这张图移除 ' + count + ' 个节点和对应的 ' + total + ' 个播放项。初始节点图不受影响。';
       }
       $('board-note').textContent = note;
@@ -401,7 +421,7 @@
         data.graphs.splice(data.graphs.indexOf(active), 1);
         show(null);
       } else if (action === 'remove') {
-        dropSelection();
+        dropSelection(removing);
         return;
       } else if (action === 'rename') {
         active.name = title;
@@ -425,11 +445,12 @@
       if (!$('board-options').contains(e.target)) $('board-options').open = false;
     });
 
-    function dropSelection() {
-      const ids = host.selection();
-      if (ids.has(host.current()) || (playing >= 0 && active.playlist.some(id => ids.has(id)))) {
+    function dropSelection(ids) {
+      if (ids.has(host.current())) {
         stop();
         host.close();
+      } else if (playing >= 0) {
+        playing -= active.playlist.slice(0, playing).filter(id => ids.has(id)).length;
       }
       removeNodes(active, ids);
       completed = '';
@@ -439,7 +460,7 @@
     $('board-remove').onclick = () => {
       const ids = host.selection();
       if (active.playlist.some(id => ids.has(id))) prompt('remove');
-      else dropSelection();
+      else dropSelection(ids);
     };
     $('board-grid').onclick = () => {
       host.arrange();
@@ -758,7 +779,7 @@
     $('queue-stop').onclick = () => { stop('已停止'); host.close(); };
 
     return {
-      reset, lock, selection, append, advance, stop, pause,
+      reset, lock, selection, append, advance, stop, pause, mayLeave,
       get adding() { return adding; },
       get index() { return playing; },
       get nextId() { return playing >= 0 ? active.playlist[playing + 1] : null; },

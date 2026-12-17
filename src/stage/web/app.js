@@ -2686,9 +2686,12 @@
 
   function highlight(i) {
     state.curLine = i;
+    var current;
     document.querySelectorAll('#text .lb[data-i]').forEach(function (d) {
       d.classList.toggle('on', +d.dataset.i === i);
+      if (+d.dataset.i === i) current = d;
     });
+    if (current && boards.index >= 0) current.scrollIntoView({ block: 'nearest' });
   }
 
   // ------------------------------------------------------------ iframe 通信
@@ -3028,7 +3031,7 @@
 
   // 关闭剧情图：让服务端忘掉当前游戏，再回到首页
   $('#closegraph').onclick = async function () {
-    if (!await boards.flush()) return;
+    if (!await boards.mayLeave()) return;
     closePreview();
     stopLayout();
     stopGeneration();
@@ -3093,7 +3096,7 @@
 
   async function openPath(p) {
     if (state.busy) return;
-    if (!await boards.flush()) return;
+    if (!await boards.mayLeave()) return;
     var wasGenerating = gen.on || gen.starting;
     stopGeneration();
     setBusy(true, '正在解析剧情…（第一次要几秒）');
@@ -3139,7 +3142,6 @@
   }
 
   async function reloadGraph() {
-    if (!await boards.flush()) return;
     await load();   // load() 末尾会 restoreView()，这里不要再 fit()，否则覆盖恢复的视图
   }
 
@@ -3702,6 +3704,8 @@
     if (state.byId[id]) select(id);
   };
   window.__stageState = state;
-  window.__stageReload = reloadGraph;
+  window.__stageReload = async function () {
+    if (await boards.mayLeave()) return reloadGraph();
+  };
   window.__stageOpenPath = openPath;
 })();

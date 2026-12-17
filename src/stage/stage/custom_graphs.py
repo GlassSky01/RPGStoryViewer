@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from pathlib import Path
 
 
 def _point(xy) -> bool:
+    # 保证在前端按网格逐格枚举时，坐标加一仍能精确前进。
     return (isinstance(xy, list) and len(xy) == 2
-            and all(type(v) in (int, float) and abs(v) <= sys.float_info.max for v in xy))
+            and all(type(v) in (int, float) and abs(v) < 2**53 for v in xy))
 
 
 def _document(value, nodes: dict, *, loading: bool) -> dict | None:
@@ -75,6 +75,8 @@ def save(folder: Path, nodes: dict, value) -> bool:
             old = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(old, dict) or type(old.get("time")) is not int or old["time"] > doc["time"]:
                 return False
+            if old["time"] == doc["time"]:
+                return old == doc
         folder.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(".tmp")
         temp.write_text(json.dumps(doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")

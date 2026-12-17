@@ -153,9 +153,20 @@ class BoardBrowserTests(unittest.TestCase):
         run(r"""
           change(by('board-switch').options[1].value);
           expect(state.custom.playlist.join()==='a,a,b,a-c1','persisted');
-          card('a');click('board-remove');click('board-confirm');
+          click('queue-play');
+          const win = by('player').contentWindow;
+          await wait(()=>win.requests?.length===1);
+          click('board-remove');
+          expect(by('board-dialog').open,'confirm removing both instances of a');
+          win.emit('end');
+          await wait(()=>win.requests.length===2);
+          win.emit('end');
+          await wait(()=>win.requests.length===3);
+          click('board-confirm');
           expect(state.custom.playlist.join()==='b,a-c1' && !state.byId.a,'cascade only deleted card');
+          expect(state.sel==='b' && by('queue-items').firstChild.classList.contains('current'),'keep current item');
           expect(document.querySelector('.route-arrow[data-from="b"][data-to="a-c1"]'),'remaining edge');
+          click('queue-stop');
           await wait(()=>by('board-save').textContent==='已保存');
         """)
         saved = custom_graphs.read(root / '.stage', server.State.index().nodes)['graphs'][0]

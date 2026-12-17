@@ -52,11 +52,13 @@ class CustomGraphTests(unittest.TestCase):
     def test_stale_invalid_and_cross_game_writes_leave_saved_graphs_alone(self):
         self.assertTrue(self.post(self.data))
         self.assertFalse(self.post({"time": 100, "graphs": []}))
+        self.assertTrue(self.post(self.data))
+        self.assertFalse(self.post({"time": 101, "graphs": []}))
         self.assertFalse(self.post({"time": 103, "graphs": []}, "other"))
         for bad in ({"name": "  "}, {"id": "drawing-2"}, {"nodes": ["a", "a"]},
                     {"nodes": ["start"]}, {"nodes": ["a", "missing"]}, {"nodes": ["b"]},
                     {"playlist": ["unknown"]}, {"positions": {"b": [0, float("inf")]}},
-                    {"positions": {"outside": [0, 1]}}):
+                    {"positions": {"outside": [0, 1]}}, {"positions": {"a": [1e40, 1]}}):
             doc = copy.deepcopy(self.data)
             doc["graphs"][0].update(bad)
             self.assertFalse(self.post(doc), bad)

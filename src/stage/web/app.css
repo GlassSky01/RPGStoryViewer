@@ -44,8 +44,9 @@ header .tabs select, #board-target {background:var(--panel2); color:var(--fg); b
 #board-options button {width:100%; justify-content:start; background:transparent; border:0}
 #board-options button:hover {background:#273143}
 #board-delete, #board-remove:not(:disabled):hover {color:#ff9c9c}
-#board-save {font-size:11px; margin-left:5px; color:var(--dim); white-space:nowrap}
-#board-save.failed {color:var(--warn)}
+header #board-save {font-size:11px; padding:0 2px; color:var(--dim); white-space:nowrap; opacity:1}
+body:not(.custom) #board-save:not(.failed), #board-save:empty {display:none}
+#board-save.failed {color:var(--warn); text-decoration:underline; text-underline-offset:3px}
 #queue-toggle[aria-expanded="true"], #queue-add[aria-pressed="true"] {background:#1b3354; color:#b0d4ff; border-color:#416ca5}
 .search-box {position:relative; display:flex; align-items:center; color:var(--dim)}
 .search-box .ico {position:absolute; left:9px; pointer-events:none}
@@ -171,8 +172,7 @@ dialog h2 {font-size:16px}
   #bar .path {max-width:19vw}
 }
 @media(max-width:1150px) {
-  #bar .path, header .sp {display:none}
-  #board-save:empty {display:none}
+  #bar .path {display:none}
   .custom #panel {width:clamp(310px,var(--panel-width,40vw),60vw)}
 }
 @media(max-width:920px) {
@@ -186,5 +186,5 @@ dialog h2 {font-size:16px}
   .titlebar .meta {display:none}
   .titlebar h1 {margin-right:auto}
   .custom #queue {position:absolute; inset:0 auto 0 0; z-index:1; box-shadow:5px 0 18px #0004}
-  #board-guide {display:none}
+  body:not(.is-adding) #board-guide {display:none}
 }
