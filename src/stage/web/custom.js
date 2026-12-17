@@ -32,22 +32,28 @@
     return true;
   }
 
-  // 缺少坐标的节点落在空的格子上。手动拖过的卡可能横跨多个格子。
+  // 从底行向上填格。按已有位置反算占用时也要翻转 Y，手动拖过的卡可能横跨多个格子。
   function layout(graph, aspect, reset) {
     const cols = Math.max(1, Math.ceil(Math.sqrt(graph.nodes.length * Math.max(0.6, Math.min(aspect, 2.4)) * STEP_Y / STEP_X)));
     if (reset) graph.positions = {};
     const occupied = new Set();
-    for (const [x, y] of Object.values(graph.positions)) {
+    let topRow = 0;
+    for (const [x, screenY] of Object.values(graph.positions)) {
+      const y = -screenY;
+      // 分批添加时列数可能增加，继续填最高一行，不折回下方补列。自由拖动的卡只参与避让。
+      if (x >= 0 && x % STEP_X === 0 && y % STEP_Y === 0 && y <= graph.nodes.length * STEP_Y) {
+        topRow = Math.max(topRow, y / STEP_Y);
+      }
       for (let col = Math.ceil((x - 191) / STEP_X); col <= (x + 191) / STEP_X; ++col) {
         for (let row = Math.ceil((y - 105) / STEP_Y); row <= (y + 105) / STEP_Y; ++row) {
           if (col >= 0 && col < cols && row >= 0) occupied.add(row * cols + col);
         }
       }
     }
-    let index = 0;
+    let index = topRow * cols;
     for (const id of graph.nodes) if (!graph.positions[id]) {
       while (occupied.has(index)) ++index;
-      graph.positions[id] = [index % cols * STEP_X, Math.floor(index / cols) * STEP_Y];
+      graph.positions[id] = [index % cols * STEP_X, 0 - Math.floor(index / cols) * STEP_Y];
       ++index;
     }
     return graph.positions;
@@ -77,9 +83,10 @@
     return first || '无对白';
   }
 
-  // 往返和重复播放共用一组曲线通道，每一段都有自己的箭头和起点序号。
+  // order 同时是起点的 1 基位次和终点的 0 基下标。入口指向第 1 项，用播放图标代替数字 0。
   function routes(playlist) {
-    const pairs = new Map(), result = [];
+    if (!playlist.length) return [];
+    const pairs = new Map(), result = [{from:null, to:playlist[0], order:0, lane:0}];
     for (let i = 1; i < playlist.length; ++i) {
       const from = playlist[i - 1], to = playlist[i];
       const key = from < to ? from + '>' + to : to + '>' + from;
@@ -100,6 +107,12 @@
   // 返回三次贝塞尔曲线、编号中心和包围盒。SVG 与 Canvas 共用相同几何数据。
   function geometry(route, x, y, x2, y2, width) {
     const hw = width / 2 + 3, hh = CARD_HEIGHT / 2 + 3;
+    if (route.from === null) {
+      const tip = y2 + hh, start = tip + 49;
+      const cx = x2 + route.lane;
+      return { entry:true, points:[cx,start, cx,start-16, cx,tip+16, cx,tip],
+        label:[cx,start], size:24, bounds:[cx-14,tip-2,cx+14,start+14] };
+    }
     const dx = x2 - x, dy = y2 - y, len = Math.hypot(dx, dy);
     let points;
     if (route.from === route.to || len < 1) {
@@ -152,6 +165,10 @@
     }
     for (const n of nodes) overlaps(sx(n), sy(n), width + 10, CARD_HEIGHT + 10, true);
     return shape => {
+      if (shape.entry) {
+        overlaps(...shape.label, 30, 30, true);
+        return;
+      }
       const p = shape.points;
       for (let i = 0; i <= 18; i++) {
         const t = .5 + (i % 2 ? -1 : 1) * Math.ceil(i / 2) * .045, u = 1 - t;
@@ -166,32 +183,53 @@
   }
 
   function createArrow(el, route) {
-    const group = el('g');
-    group.setAttribute('class', 'route-arrow');
-    Object.assign(group.dataset, { from: route.from, to: route.to, order: route.order });
-    const path = el('path'), label = el('g'), box = el('rect'), text = el('text');
-    path.setAttribute('marker-end', 'url(#route-tip)');
-    label.setAttribute('class', 'route-label');
-    label.dataset.order = route.order;
-    box.setAttribute('height', 22);
-    box.setAttribute('rx', 11);
-    text.textContent = route.order;
-    group.append(path);
+    const group = el('g'), entry = route.from === null;
+    const path = el('path'), hit = el('path'), tip = el('path');
+    const label = el('g'), box = el('rect'), text = el(entry ? 'path' : 'text');
+    group.setAttribute('class', entry ? 'route-arrow route-entry' : 'route-arrow');
+    if (!entry) group.dataset.from = route.from;
+    path.setAttribute('class', 'route-line');
+    hit.setAttribute('class', 'route-hit');
+    // SVG marker 本身不接收点击。放大后尖端比箭身的命中区更宽，需要独立路径。
+    tip.setAttribute('class', 'route-tip');
+    tip.setAttribute('d', 'M1 0L-11 -6V6Z');
+    label.setAttribute('class', entry ? 'route-label route-entry' : 'route-label');
+    label.setAttribute('role', 'button');
+    label.setAttribute('tabindex', '0');
+    const hint = '从第 ' + (route.order + 1) + ' 项播放 · ' + route.to;
+    label.setAttribute('aria-label', hint);
+    box.setAttribute('height', entry ? 24 : 22);
+    box.setAttribute('rx', entry ? 12 : 11);
+    if (entry) text.setAttribute('d', 'M-3.5 -5L5 0L-3.5 5Z');
+    else text.textContent = route.order;
+    group.append(path, hit, tip);
     label.append(box, text);
+    for (const item of [group, label]) {
+      Object.assign(item.dataset, { to:route.to, order:route.order });
+      const title = el('title');
+      title.textContent = hint;
+      item.append(title);
+    }
     group.label = label;
     return group;
   }
 
   function positionArrow(group, shape) {
-    const path = group.firstChild, [box, text] = group.label.children;
+    const [path, hit, tip] = group.children, [box, text] = group.label.children;
     const [a,b,c,d,e,f,g,h] = shape.points;
     const [x,y] = shape.label;
-    path.setAttribute('d', 'M' + a + ' ' + b + ' C' + [c,d,e,f,g,h].join(' '));
+    const curve = 'M' + a + ' ' + b + ' C' + [c,d,e,f,g,h].join(' ');
+    path.setAttribute('d', curve);
+    hit.setAttribute('d', curve);
+    tip.setAttribute('transform', 'translate(' + g + ',' + h + ') rotate(' + Math.atan2(h-f,g-e) * 180 / Math.PI + ')');
     box.setAttribute('x', x - shape.size / 2);
-    box.setAttribute('y', y - 11);
+    box.setAttribute('y', y - (shape.entry ? 12 : 11));
     box.setAttribute('width', shape.size);
-    text.setAttribute('x', x);
-    text.setAttribute('y', y + 4);
+    if (shape.entry) text.setAttribute('transform', 'translate(' + x + ',' + y + ')');
+    else {
+      text.setAttribute('x', x);
+      text.setAttribute('y', y + 4);
+    }
   }
 
   function drawArrow(ctx, edge, active) {
@@ -217,15 +255,25 @@
     ctx.fill();
     ctx.restore();
     ctx.beginPath();
-    ctx.roundRect(x - size/2, y - 11, size, 22, 11);
-    ctx.fillStyle = active ? '#2d72d5' : '#193868';
+    if (edge.shape.entry) ctx.arc(x, y, 12, 0, 2 * Math.PI);
+    else ctx.roundRect(x - size/2, y - 11, size, 22, 11);
+    ctx.fillStyle = active || edge.shape.entry ? '#2d72d5' : '#193868';
     ctx.fill();
     ctx.lineWidth = 1.2;
     ctx.stroke();
     ctx.fillStyle = '#e4f2ff';
-    ctx.textAlign = 'center';
-    ctx.font = '600 12px system-ui';
-    ctx.fillText(edge.route.order, x, y + 4);
+    if (edge.shape.entry) {
+      ctx.beginPath();
+      ctx.moveTo(x-3.5,y-5);
+      ctx.lineTo(x+5,y);
+      ctx.lineTo(x-3.5,y+5);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.textAlign = 'center';
+      ctx.font = '600 12px system-ui';
+      ctx.fillText(edge.route.order, x, y + 4);
+    }
     ctx.restore();
   }
 
@@ -504,6 +552,7 @@
         if (!box.disabled) ++available;
         if (box.checked) ++checked;
         row.querySelector('em').textContent = box.disabled ? '已在图中' : box.checked ? '已选' : '';
+        row.querySelector('.source-copy').setAttribute('aria-pressed', String(box.checked));
         row.classList.toggle('current', id === host.current());
       }
       $('source-all').disabled = !available;
@@ -561,11 +610,11 @@
         input.setAttribute('aria-label', '选择 ' + node.id);
         const copy = element('button', 'source-copy');
         const excerpt = sourceExcerpt(node, query);
-        copy.title = ['在初始图预览 ' + node.id, node.title, excerpt].filter(Boolean).join('\n');
+        copy.title = [(input.disabled ? '定位 ' : '定位并切换选择 ') + node.id, node.title, excerpt].filter(Boolean).join('\n');
         const id = element('span', 'source-id');
         id.append(highlightText(element('span'), node.id, query), element('em'));
         copy.append(highlightText(element('strong'), node.title || node.id, query), highlightText(element('small'), excerpt, query), id);
-        row.append(input, copy);
+        row.append(input, copy, button('play', '播放 ' + node.id, 'source-row-play'));
         fragment.append(row);
       }
       if (!rows.length) fragment.append(element('p', '', selectedOnly && !selected.size ? '还没有选中节点' : '没有匹配的节点'));
@@ -703,13 +752,17 @@
     $('source-q').onkeydown = e => {
       if (e.key === 'Enter' && !e.isComposing && rows.length) {
         e.preventDefault();
-        host.preview(rows[0].node.id);
+        host.locate(rows[0].node.id);
       }
     };
     $('source-current').onclick = () => pickNodes([host.current()]);
     sourceList.onclick = e => {
-      const copy = e.target.closest('.source-copy');
-      if (copy) host.preview(copy.parentElement.dataset.id);
+      const row = e.target.closest('.source-row');
+      if (!row || e.target.closest('input')) return;
+      const id = row.dataset.id;
+      if (e.target.closest('.source-row-play')) return host.preview(id);
+      host.locate(id);
+      pickNodes([id]);
     };
     sourceList.onchange = e => pickNodes([e.target.value], e.target.checked ? 'add' : 'remove');
     $('source-all').onchange = e => {
@@ -736,8 +789,8 @@
       play.append(element('span', 'num', index + 1), info);
       const move = element('div', 'move-buttons');
       const up = button('up', '上移', 'up'), down = button('down', '下移', 'down');
-      up.disabled = !index;
-      down.disabled = index + 1 === active.playlist.length;
+      up.disabled = index + 1 === active.playlist.length;
+      down.disabled = !index;
       move.append(up, down);
       row.append(handle, play, move, button('close', '移除这一项', 'remove'));
       return row;
@@ -748,18 +801,20 @@
       $('queue-count').textContent = count;
       $('queue-add').disabled = !active || !active.nodes.length;
       $('queue-play').disabled = !count;
-      $('queue-play').querySelector('use').setAttribute('href', running && !paused ? '#i-pause' : '#i-play');
-      $('queue-play').querySelector('span').textContent = running ? (paused ? '继续播放' : '暂停') : '播放全部';
-      $('queue-stop').disabled = !running;
+      $('queue-play').querySelector('use').setAttribute('href', running ? '#i-stop' : '#i-play');
+      $('queue-play').querySelector('span').textContent = running ? '停止' : '播放';
+      $('queue-play').title = running ? '停止列表播放' : '从第 1 项开始播放';
+      $('queue-pause').disabled = !running;
+      $('queue-pause').querySelector('use').setAttribute('href', paused ? '#i-play' : '#i-pause');
+      $('queue-pause').querySelector('span').textContent = paused ? '继续' : '暂停';
       $('queue-next').disabled = !running || playing + 1 === count;
       $('queue-skip').hidden = !running;
       $('queue-skip').disabled = $('queue-next').disabled;
-      $('play').hidden = running;
       $('queue-status').textContent = running
         ? (paused ? '已暂停' : '正在播放') + ' · ' + (playing + 1) + ' / ' + count
-        : completed || (count ? '共 ' + count + ' 项 · 按列表顺序播放' : '等待添加播放项');
+        : completed || (count ? '共 ' + count + ' 项 · 从下往上播放' : '等待添加播放项');
       $('queue-hint').textContent = adding ? '依次点击图中节点，可重复添加。按 Esc 完成。'
-        : count ? '拖动排序，点击标题从该项播放。' : (active && active.nodes.length ? '点击「点选添加」，按顺序点选节点。' : '先向图中添加节点，再编排播放顺序。');
+        : count ? '拖动排序，点标题或图中箭头开始播放。' : (active && active.nodes.length ? '点击「点选添加」，按顺序点选节点。' : '先向图中添加节点，再编排播放顺序。');
       const old = list.querySelector('.current');
       if (old) {
         old.classList.remove('current');
@@ -838,9 +893,9 @@
       if (!active || !adding || !host.lookup(id)) return false;
       const index = active.playlist.push(id) - 1;
       completed = '';
-      if (index) list.lastChild.querySelector('.down').disabled = false;
+      if (index) list.lastChild.querySelector('.up').disabled = false;
       list.append(queueRow(id, index));
-      list.scrollTop = list.scrollHeight;
+      list.scrollTop = -list.scrollHeight;
       host.edges();
       updateQueue();
       store.save();
@@ -862,6 +917,7 @@
       completed = '';
       host.edges();
       renderList();
+      if (to != null) list.children[to].scrollIntoView({block:'nearest'});
       store.save();
     }
     list.onclick = e => {
@@ -871,8 +927,8 @@
       switch (btn.dataset.action) {
         case 'play': return start(i);
         case 'remove': return edit(i, null);
-        case 'up': return edit(i, i - 1);
-        case 'down': return edit(i, i + 1);
+        case 'up': return edit(i, i + 1);
+        case 'down': return edit(i, i - 1);
       }
     };
     let dragged, drop;
@@ -898,7 +954,7 @@
         let lo = 0, hi = list.children.length - 1;
         while (lo < hi) {
           const mid = Math.floor((lo + hi) / 2);
-          if (list.children[mid].getBoundingClientRect().bottom < e.clientY) lo = mid + 1;
+          if (list.children[mid].getBoundingClientRect().top > e.clientY) lo = mid + 1;
           else hi = mid;
         }
         drop = list.children[lo];
@@ -917,13 +973,14 @@
       if (!dragged) return;
       markDrop(e);
       const from = +dragged.dataset.index;
-      let to = +drop.dataset.index + Number(drop.classList.contains('after'));
+      // DOM 和播放顺序一致；显示时第 1 项在底部，上边缘对应更靠后的插入位。
+      const to = +drop.dataset.index + Number(drop.classList.contains('before'));
       list.ondragend();
       edit(from, to > from ? to - 1 : to);
     };
 
     function start(index) {
-      if (!active || !active.playlist[index]) return;
+      if (!active || picking || !active.playlist[index]) return;
       if (adding) mode(false);
       playing = index;
       completed = '';
@@ -956,11 +1013,15 @@
       updateQueue();
     }
     $('queue-next').onclick = $('queue-skip').onclick = () => start(playing + 1);
-    $('queue-play').onclick = () => playing < 0 ? start(0) : host.pause(!paused);
-    $('queue-stop').onclick = () => { stop('已停止'); host.close(); };
+    function stopPlayback() {
+      stop('已停止');
+      host.close();
+    }
+    $('queue-play').onclick = () => playing < 0 ? start(0) : stopPlayback();
+    $('queue-pause').onclick = () => host.pause(!paused);
 
     return {
-      reset, lock, selection, append, advance, stop, pause, mayLeave,
+      reset, lock, selection, append, start, advance, stop, stopPlayback, pause, mayLeave,
       pickStatus, pickNodes, sourcePreview, filterSource,
       get adding() { return adding; },
       get index() { return playing; },

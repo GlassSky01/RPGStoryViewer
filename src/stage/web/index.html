@@ -217,7 +217,7 @@
     font-size:17px;color:#cfe0ff;pointer-events:none}
   #dropveil.show{display:flex}
 </style>
-<link rel="stylesheet" href="/app.css?v=2">
+<link rel="stylesheet" href="/app.css?v=3">
 </head>
 <body>
 <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -328,7 +328,7 @@
       <button id="source-browse" aria-pressed="true">查找节点</button>
       <button id="source-selected" aria-pressed="false">待添加 <span id="source-count" aria-live="polite">0</span></button>
     </div>
-    <label class="search-box"><svg class="ico"><use href="#i-search"/></svg><input type="search" class="q" id="source-q" placeholder="搜索标题、台词或节点 ID" aria-label="在初始节点图中搜索" title="按回车预览首个结果" autocomplete="off" spellcheck="false"></label>
+    <label class="search-box"><svg class="ico"><use href="#i-search"/></svg><input type="search" class="q" id="source-q" placeholder="搜索标题、台词或节点 ID" aria-label="在初始节点图中搜索" title="按回车定位首个结果" autocomplete="off" spellcheck="false"></label>
     <div class="source-tools">
       <label><input type="checkbox" id="source-all">全选本页</label>
       <span id="source-total"></span>
@@ -346,13 +346,13 @@
     </div>
     <button id="queue-add" aria-pressed="false"><svg class="ico"><use href="#i-plus"/></svg><span>点选添加</span></button>
     <div id="queue-hint"></div>
-    <ol id="queue-items" aria-label="播放顺序"></ol>
+    <ol id="queue-items" aria-label="播放顺序，从下往上"></ol>
     <div class="queue-foot">
       <div id="queue-status" role="status"></div>
       <div class="queue-controls">
-        <button id="queue-play" class="primary"><svg class="ico"><use href="#i-play"/></svg><span>播放全部</span></button>
+        <button id="queue-play" class="primary"><svg class="ico"><use href="#i-play"/></svg><span>播放</span></button>
+        <button id="queue-pause" disabled><svg class="ico"><use href="#i-pause"/></svg><span>暂停</span></button>
         <button id="queue-next" title="下一节点" aria-label="下一节点"><svg class="ico"><use href="#i-next"/></svg></button>
-        <button id="queue-stop" title="停止播放" aria-label="停止播放"><svg class="ico"><use href="#i-stop"/></svg></button>
       </div>
     </div>
   </aside>
@@ -360,7 +360,6 @@
     <div id="graphwrap">
       <canvas id="graph-edges" aria-hidden="true" hidden></canvas>
       <svg id="graph">
-        <defs><marker id="route-tip" viewBox="0 0 12 12" refX="11" refY="6" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto"><path d="M0 0L12 6L0 12Z" fill="#65b1ff"/></marker></defs>
         <g id="root"></g>
       </svg>
       <div id="graph-selection" aria-hidden="true" hidden></div>
@@ -372,7 +371,7 @@
       <button class="primary" id="board-first"><svg class="ico"><use href="#i-plus"/></svg>选择节点</button>
     </div>
     <div class="custom-only" id="board-guide"><span></span><button id="queue-done" hidden>完成</button></div>
-    <div class="source-only" id="source-guide">点击节点预览剧情 · 点 + 选中 · Ctrl 可多选或框选</div>
+    <div class="source-only" id="source-guide">点击节点选中或取消 · 点右上角 ▶ 播放 · Ctrl 框选</div>
   </div>
   <aside id="panel" class="hide">
     <div id="panel-grip" role="separator" aria-orientation="vertical" tabindex="0" aria-label="调整预览宽度" title="拖动调整预览宽度"></div>
@@ -388,7 +387,7 @@
     <div class="controls">
       <button id="prev">← 上一句</button>
       <button id="next">下一句 →</button>
-      <button id="play">自动播放</button>
+      <button id="play">播放</button>
       <button id="pause" disabled>暂停</button>
       <button id="queue-skip" hidden>下一节点</button>
       <button id="close">关闭</button>
@@ -426,7 +425,7 @@
 <div id="bgveil"></div>
 <div id="bgcap"></div>
 
-<script src="/custom.js?v=2"></script>
-<script src="/app.js?v=56"></script>
+<script src="/custom.js?v=3"></script>
+<script src="/app.js?v=57"></script>
 </body>
 </html>

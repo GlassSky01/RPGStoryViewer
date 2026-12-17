@@ -18,9 +18,11 @@ window.emit = (kind, req = requests.at(-1), extra = {}) => {
   parent.postMessage({type:'stage',kind,node:req.id,requestId:req.options.requestId,...extra}, '*');
 };
 window.stagePause = paused => { window.paused = paused };
+window.stagePlay = playing => emit('play', requests.at(-1), {playing});
 window.stageGo = (id, auto, options) => {
   requests.push({id,auto,options});
   emit('ready');
+  if (auto) stagePlay(true);
 };
 window.stageEndPlaylist = () => {};
 parent.postMessage({type:'stage',kind:'booted'}, '*');
@@ -115,10 +117,13 @@ class BoardBrowserTests(unittest.TestCase):
           expect(!state.sel && by('panel').classList.contains('hide'),'no preview during edit');
           click('queue-done');
           const items = by('queue-items').children;
-          items[4].querySelector('.up').click();
+          expect(items[0].getBoundingClientRect().top>items[4].getBoundingClientRect().top,'first item at the bottom');
+          expect(items[0].querySelector('.down').disabled && items[4].querySelector('.up').disabled,'visual limits');
+          items[4].querySelector('.down').click();
           items[2].querySelector('.remove').click();
           expect(state.custom.playlist.join()==='a,a,b,a-c1','order and single removal');
           expect([...document.querySelectorAll('.route-label text')].map(t=>t.textContent).join()==='1,2,3','labels');
+          expect(document.querySelector('.route-arrow.route-entry[data-to="a"]'),'entry arrow');
           expect(document.querySelector('.route-arrow[data-from="a"][data-to="a"]'),'self loop');
 
           click('queue-play');
@@ -133,8 +138,9 @@ class BoardBrowserTests(unittest.TestCase):
           await wait(()=>win.requests.length===2);
           expect(win.requests[1].id==='a','duplicate first end ignored');
           expect(win.requests[1].options.requestId!==first.options.requestId,'unique request');
-          click('queue-play');
-          expect(win.paused,'pause');
+          click('queue-pause');
+          expect(win.paused && by('queue-play').textContent==='停止' && by('play').textContent==='停止','pause keeps stop');
+          expect(by('queue-pause').textContent==='继续' && by('pause').textContent==='继续','pause both panels');
           win.emit('end');
           await new Promise(r=>setTimeout(r,40));
           expect(win.requests.length===2,'no advance on pause');
@@ -144,7 +150,8 @@ class BoardBrowserTests(unittest.TestCase):
           win.emit('end');
           await wait(()=>win.requests.length===4);
           win.emit('end');
-          await wait(()=>by('queue-stop').disabled);
+          await wait(()=>by('queue-pause').disabled);
+          expect(by('queue-play').textContent==='播放' && by('play').textContent==='播放','reset after playing');
           expect(win.requests.map(r=>r.id).join()==='a,a,b,a-c1','play to last');
           click('close');
           change('');
@@ -152,6 +159,11 @@ class BoardBrowserTests(unittest.TestCase):
           card('a');
           await wait(()=>win.requests.length===5);
           expect(!win.requests.at(-1).options.independent,'original mode');
+          expect(by('play').textContent==='播放','initial graph label');
+          click('play'); click('pause');
+          expect(by('play').textContent==='停止' && !by('play').disabled && by('pause').textContent==='继续','independent controls');
+          click('play'); click('pause');
+          expect(by('play').textContent==='播放' && by('pause').textContent==='暂停','return to manual');
           win.emit('choice',win.requests.at(-1),{target:'a-c1'});
           await wait(()=>state.sel==='a-c1');
           change(by('board-switch').options[1].value);
@@ -173,7 +185,8 @@ class BoardBrowserTests(unittest.TestCase):
           expect(state.custom.playlist.join()==='b,a-c1' && !state.byId.a,'cascade only deleted card');
           expect(state.sel==='b' && by('queue-items').firstChild.classList.contains('current'),'keep current item');
           expect(document.querySelector('.route-arrow[data-from="b"][data-to="a-c1"]'),'remaining edge');
-          click('queue-stop');
+          click('queue-play');
+          expect(by('queue-pause').disabled && !state.sel,'stop by toggling play');
           await wait(()=>by('board-save').textContent==='已保存');
         """)
         saved = custom_graphs.read(self.root / '.stage', server.State.index().nodes)['graphs'][0]
@@ -189,7 +202,7 @@ class BoardBrowserTests(unittest.TestCase):
           };
           const find = text => query('source-q', text);
           const scene = id => document.querySelector('.node[data-id="'+id+'"]');
-          const pick = id => scene(id).querySelector('.source-mark')
+          const preview = id => scene(id).querySelector('.source-play')
             .dispatchEvent(new MouseEvent('click',{bubbles:true}));
           const count = () => Number(by('source-count').textContent);
           const wrap = by('graphwrap');
@@ -210,9 +223,12 @@ class BoardBrowserTests(unittest.TestCase):
           find('CLUE');
           expect(document.querySelector('.source-copy small mark').textContent==='clue','matched excerpt');
           document.querySelector('.source-copy').click();
+          expect(count()===1 && !state.sel && by('panel').classList.contains('hide'),'row only adds');
+          document.querySelector('.source-copy').click();
+          document.querySelector('.source-row-play').click();
           const win = by('player').contentWindow;
           await wait(()=>win.requests?.length===1);
-          expect(!win.requests[0].options.independent && !count() && state.sel==='a','preview without adding');
+          expect(win.requests[0].auto && !win.requests[0].options.independent && !count() && state.sel==='a','play without adding');
           expect(by('text').textContent.includes('the clue') && document.querySelector('.choice-link'),'full dialogue');
           expect(by('text').scrollTop>0 && by('text').querySelector('mark')?.textContent==='clue','reveal match');
           find('for the');
@@ -236,19 +252,28 @@ class BoardBrowserTests(unittest.TestCase):
 
           click('board-add');
           expect(!count() && !by('source-q').value && state.filter==='all','new selection');
-          card('a'); document.querySelector('.choice-link').click();
+          const before = win.requests.length;
+          card('a');
+          expect(count()===1 && !state.sel && win.requests.length===before,'card selects without preview');
+          card('a'); await frame();
+          const bounds = scene('a').querySelector('rect').getBoundingClientRect();
+          const play = scene('a').querySelector('.source-play').getBoundingClientRect();
+          expect(play.bottom<=bounds.top && play.left>bounds.right-40,'play above top right corner');
+          preview('a');
+          expect(win.requests.at(-1).auto && state.sel==='a' && !count(),'button plays without selecting');
+          document.querySelector('.choice-link').click();
           expect(state.sel==='a-c1' && !count(),'navigate from card and dialogue');
-          pick('a');
-          expect(count()===1 && state.sel==='a-c1','plus only selects');
-          pick('a');
+          card('a');
+          expect(count()===1 && state.sel==='a-c1','card does not interrupt the preview');
+          card('a');
           expect(!count(),'toggle off');
           mouse(scene('a'),'mousedown',350,260,true); mouse(scene('a'),'mouseup',350,260,true);
           expect(count()===1 && state.sel==='a-c1' && !scene('a-c1').classList.contains('picked'),'ctrl-click');
           await frame();
           const locationPicker = scene('b').querySelector('.gsel');
           locationPicker.value = 'c'; locationPicker.dispatchEvent(new Event('change'));
-          expect(state.sel==='c' && scene('b').querySelector('.nid').textContent==='c','concrete location');
-          pick('b');
+          expect(state.sel==='a-c1' && scene('b').querySelector('.nid').textContent==='c','change location without playback');
+          card('b');
           expect(count()===2 && document.querySelector('.source-row[data-id="c"] input').checked,'actual ID');
           click('source-confirm');
           expect(state.custom===graph && graph.nodes.join()==='a,c' && !state.edges.length,'independent cards');
@@ -263,8 +288,10 @@ class BoardBrowserTests(unittest.TestCase):
           find('c');
           expect(scene('b').querySelector('.gsel').value==='c' && !state.sel,'exact ID targets the merged location');
           by('source-q').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
+          expect(!state.sel && !count(),'Enter only locates');
+          preview('b');
           expect(state.sel==='c' && by('source-current').disabled && scene('b').classList.contains('in-board'),'existing preview');
-          pick('b');
+          card('b');
           expect(!count(),'prevent duplicates');
           click('close'); find(''); click('fit'); await frame(); await frame();
           const r = wrap.getBoundingClientRect();
@@ -300,7 +327,7 @@ class BoardBrowserTests(unittest.TestCase):
             by('source-q').value=text;
             by('source-q').dispatchEvent(new Event('input'));
           };
-          const preview = () => by('source-q').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
+          const locate = () => by('source-q').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
           const escape = () => by('source-q').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
           const selectedCard = () => document.querySelector('.node[data-id="map320"].picked');
           click('board-create'); by('board-name').value='Many scenes'; click('board-confirm');
@@ -316,12 +343,23 @@ class BoardBrowserTests(unittest.TestCase):
           click('source-browse');
           expect(by('source-q').value==='map' && by('source-page').textContent.startsWith('2 /') &&
             by('source-items').scrollTop===300 && by('source-items').firstElementChild.dataset.id===picked,'restore page');
-          search('map320'); preview(); click('source-current'); await wait(selectedCard);
+          search('map320'); locate();
+          await wait(()=>document.querySelector('.node[data-id="map320"]'));
+          card('map320'); await wait(selectedCard);
           const camera = JSON.stringify(state.view);
-          click('fit'); await frame(); await frame();
+          click('fit');
+          for(let i=0;i<20 && state.view.k>=.2;i++)
+            by('graphwrap').dispatchEvent(new WheelEvent('wheel',{deltaY:100,clientX:720,clientY:430}));
+          await frame(); await frame();
           expect(!selectedCard() && !by('graph-edges').hidden,'zoom out to overview');
-          preview(); await wait(selectedCard);
+          locate(); await wait(selectedCard);
           expect(JSON.stringify(state.view)===camera,'locate card and restore check mark');
+          selectedCard().querySelector('.source-play').dispatchEvent(new MouseEvent('click',{bubbles:true}));
+          expect(!state.booted && by('play').textContent==='停止' && !by('play').disabled,'allow stop during boot');
+          click('play');
+          const win = by('player').contentWindow;
+          await wait(()=>win.requests?.length===1);
+          expect(!win.requests[0].auto && by('play').textContent==='播放','respect stop after boot');
           search(''); escape();
           expect(!state.sel && state.picking && by('source-count').textContent==='2','escape closes just the preview');
           click('source-confirm');
@@ -329,4 +367,114 @@ class BoardBrowserTests(unittest.TestCase):
           click('board-add'); escape();
           expect(!state.picking && state.custom.nodes.length===2,'escape returns to custom graph');
           await wait(()=>by('board-save').textContent==='已保存');
+        """)
+
+    def test_arrows_start_at_destination_and_sort_upwards(self):
+        self.run_page(r"""
+          const frame = () => new Promise(resolve=>requestAnimationFrame(resolve));
+          const list = by('queue-items'), rows = list.children;
+          const route = i => document.querySelector('.route-arrow[data-order="'+i+'"]');
+          const label = i => document.querySelector('.route-label[data-order="'+i+'"]');
+          const current = () => Number(list.querySelector('.current')?.dataset.index);
+          const hit = target => target.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+          click('board-create'); click('board-confirm'); click('board-add'); click('source-all'); click('source-confirm');
+          click('queue-add'); card('a'); click('queue-done');
+          expect(route(0)?.dataset.to==='a' && !label(0).querySelector('text'),'single item has an unnumbered entry');
+          await frame(); await frame();
+          const path = route(0).querySelector('.route-line');
+          const end = path.getPointAtLength(path.getTotalLength());
+          const pivot = end.matrixTransform(path.getScreenCTM());
+          for(let i=0;i<20 && state.view.k<2.5;i++)
+            by('graphwrap').dispatchEvent(new WheelEvent('wheel',{deltaY:-1,clientX:pivot.x,clientY:pivot.y}));
+          await frame(); await frame();
+          const tip = new DOMPoint(end.x+4, end.y+10).matrixTransform(path.getScreenCTM());
+          const target = document.elementFromPoint(tip.x,tip.y);
+          expect(target?.closest('.route-arrow')===route(0),'zoomed arrowhead is clickable up to its edge');
+          hit(target);
+          const win = by('player').contentWindow;
+          await wait(()=>win.requests?.length===1);
+          expect(current()===0 && win.requests[0].id==='a','play from first arrow');
+          click('pause'); click('play');
+          expect(by('queue-pause').disabled && !state.sel && by('queue-play').textContent==='播放','stop while paused');
+          click('fit');
+          click('queue-add'); card('b'); card('a'); card('c'); click('queue-done');
+          expect(state.custom.playlist.join()==='a,b,a,c','duplicate positions');
+          hit(label(2).querySelector('text'));
+          expect(current()===2 && win.requests.at(-1).id==='a' && win.requests.at(-1).options.nextId==='c','target the second a');
+          expect(route(2).classList.contains('current') && !route(0).classList.contains('current'),'highlight incoming edge');
+          const old = win.requests.at(-1);
+          hit(route(1).querySelector('.route-line'));
+          expect(current()===1 && state.sel==='b','click path, not its source');
+          win.emit('end',old); await frame();
+          expect(current()===1,'ignore a late event from the previous arrow');
+          win.emit('end'); await wait(()=>current()===2);
+          expect(state.sel==='a','continue from clicked occurrence');
+          label(3).dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+          expect(current()===3 && state.sel==='c','keyboard arrow');
+          click('queue-pause'); click('queue-play');
+          expect(!state.sel && by('queue-pause').disabled && by('queue-play').textContent==='播放','stop from list');
+
+          const drag = (from, onto, above) => {
+            const dataTransfer=new DataTransfer();
+            rows[from].dispatchEvent(new DragEvent('dragstart',{bubbles:true,dataTransfer}));
+            const r=rows[onto].getBoundingClientRect();
+            rows[onto].dispatchEvent(new DragEvent('drop',{bubbles:true,dataTransfer,clientY:above?r.top+2:r.bottom-2}));
+          };
+          drag(0,3,true);
+          expect(state.custom.playlist.join()==='b,a,c,a' && route(0).dataset.to==='b','drop above last, replace entry');
+          drag(3,0,false);
+          expect(state.custom.playlist.join()==='a,b,a,c','drop below first');
+          rows[0].querySelector('.up').click();
+          expect(state.custom.playlist.join()==='b,a,a,c','up moves later');
+          hit(route(2));
+          expect(current()===2 && state.sel==='a','self edge targets second occurrence');
+          rows[2].querySelector('.down').click();
+          expect(current()===1 && label(1).classList.contains('current'),'same occurrence follows reorder');
+          click('queue-play'); click('queue-add');
+          for(let i=0;i<20;++i) card('b');
+          click('queue-done'); await frame();
+          expect(list.scrollTop<0 && list.lastChild.getBoundingClientRect().top>=list.getBoundingClientRect().top-1,'append scrolls up');
+          click('queue-play'); await frame();
+          expect(current()===0 && Math.abs(list.scrollTop)<8,'start scrolls to bottom');
+          click('queue-play'); await wait(()=>by('board-save').textContent==='已保存');
+        """)
+
+    def test_large_board_canvas_routes(self):
+        nodes = server.State.graph['nodes']
+        extra = ['n%d' % i for i in range(2000)]
+        nodes.extend({'id': key, 'title': key, 'kind': 'talk', 'source': {'map': 2, 'event': i+1},
+                      'pos': {'x': i, 'depth': 0}, 'lines': [{'t': [key]}]} for i, key in enumerate(extra))
+        positions = {'a': [0, 0], 'b': [270, 0], 'c': [270, -158]}
+        positions.update({key: [(i % 50 + 3) * 270, -(i // 50) * 158] for i, key in enumerate(extra)})
+        self.assertTrue(custom_graphs.save(self.root / '.stage', {n['id']: n for n in nodes}, {
+            'time': 1, 'graphs': [{'id': 'many', 'name': 'Many scenes', 'nodes': list(positions),
+                                    'positions': positions, 'playlist': ['a', 'b', 'c', 'a']}]}))
+        self.run_page(r"""
+          const frame = () => new Promise(resolve=>requestAnimationFrame(resolve));
+          const wrap = by('graphwrap');
+          change('many');
+          by('q').value='a'; by('q').dispatchEvent(new Event('input'));
+          by('q').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
+          await wait(()=>state.sel==='a'); await frame(); await frame();
+          const view = wrap.getBoundingClientRect();
+          const cx=view.left+view.width/2, cy=view.top+view.height/2;
+          for(let i=0;i<50 && state.view.k<1;i++)
+            wrap.dispatchEvent(new WheelEvent('wheel',{deltaY:-1,clientX:cx,clientY:cy}));
+          await frame(); await frame();
+          expect(!document.querySelector('.route-arrow') && !by('graph-edges').hidden,'canvas paths');
+          const clickArrow = (dx, dy) => {
+            const a=document.querySelector('.node[data-id="a"] rect').getBoundingClientRect();
+            const x=a.left+a.width/2+dx*state.view.k, y=a.top+a.height/2+dy*state.view.k;
+            const target=document.elementFromPoint(x,y);
+            expect(wrap.contains(target) && !target.closest('.node'),'exposed canvas arrow');
+            for(const type of ['mousedown','mouseup','click']) target.dispatchEvent(new MouseEvent(type,
+              {bubbles:true,clientX:x,clientY:y,buttons:type==='mousedown'?1:0}));
+          };
+          clickArrow(0,88);
+          expect(by('queue-items').children[0].classList.contains('current'),'canvas entry');
+          clickArrow(135,0);
+          expect(state.sel==='b' && by('queue-items').children[1].classList.contains('current'),'canvas label');
+          clickArrow(0,63);
+          expect(state.sel==='a' && by('queue-items').children[0].classList.contains('current'),'canvas line');
+          click('queue-play');
         """)

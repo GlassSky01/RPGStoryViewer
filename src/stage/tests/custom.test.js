@@ -37,6 +37,24 @@ test('new cards fill unoccupied grid slots without disturbing manual positions',
   assert.deepEqual(custom.layout(board, 1.4, true).first, [0, 0]);
 });
 
+test('new rows grow upwards, including after the grid widens or a manual card occupies two rows', () => {
+  const graph = custom.emptyGraph('bottom', '向上');
+  for (let i=0; i<30; ++i) {
+    custom.addNodes(graph, [String(i)]);
+    const positions = custom.layout(graph, 1);
+    if (i) assert(positions[i][1] <= positions[i-1][1]);
+  }
+  assert(graph.positions[29][1] < 0);
+  graph.positions[0] = [135,-79];
+  custom.addNodes(graph, ['last']);
+  custom.layout(graph, 1.4);
+  assert.deepEqual(graph.positions[0], [135,-79]);
+  const ordered = Object.values(custom.layout(graph, 1.4, true));
+  assert.deepEqual(ordered[0], [0,0]);
+  assert(ordered.every((p,i) => !i || p[1] <= ordered[i-1][1]));
+  assert(ordered.at(-1)[1] < 0);
+});
+
 test('source search includes merged locations and ranks exact ids first', () => {
   const rows = ['ce431-c1', 'ce431', 'm1e1p2', 'ce43'].map((id, body) =>
     ({id, node: {id, rep:'ce431'}, body, title:body === 2 ? 'ce431' : ''}));
@@ -56,28 +74,32 @@ test('picker shows the matching dialogue even when it is not the first line', ()
   assert.equal(custom.sourceExcerpt({lines:[]}, ''), '无对白');
 });
 
-test('one labelled arrow per transition, including reverse, repeated and self edges', () => {
+test('each playlist position has an incoming arrow, including the first, repeated and self edges', () => {
   const list = ['a','b','a','a','a','b','a','b'];
   const edges = custom.routes(list);
-  assert.deepEqual(custom.routes(['a']), []);
-  assert.equal(edges.length, list.length - 1);
+  assert.deepEqual(custom.routes([]), []);
+  assert.deepEqual(custom.routes(['a']), [{from:null,to:'a',order:0,lane:0}]);
+  assert.equal(edges.length, list.length);
   const labels = new Set();
   edges.forEach((e, i) => {
-    assert.deepEqual([e.from, e.to, e.order], [list[i], list[i+1], i + 1]);
+    assert.deepEqual([e.from, e.to, e.order], [i ? list[i-1] : null, list[i], i]);
     const x1 = e.from === 'a' ? 0 : 270, x2 = e.to === 'a' ? 0 : 270;
     const shape = custom.geometry(e, x1, 0, x2, 0, 158);
     const [left, top, right, bottom] = shape.bounds;
     assert(shape.points.every(Number.isFinite));
     assert(shape.label[0] >= left && shape.label[0] <= right);
     assert(shape.label[1] >= top && shape.label[1] <= bottom);
-    if (x1 !== x2) assert.equal(Math.abs(shape.points[6] - x2), 82);
+    if (i===0) {
+      assert(shape.entry && shape.points[1] > shape.points[7]);
+      assert.deepEqual(shape.points.slice(-2), [x2,39]);
+    } else if (x1 !== x2) assert.equal(Math.abs(shape.points[6] - x2), 82);
     labels.add(shape.label.join(','));
   });
   assert.equal(labels.size, edges.length);
 });
 
 test('dragged arrows remain finite and change endpoints in every direction', () => {
-  const edge = custom.routes(['a','b'])[0];
+  const edge = custom.routes(['a','b'])[1];
   for (const [dx, dy] of [[0,0],[1,1],[-20,0],[0,158],[0,-158],[0,316],[270,158],[-270,158],[540,0]]) {
     const g = custom.geometry(edge, 1, 2, 1 + dx, 2 + dy, 158);
     assert([...g.label, ...g.bounds, ...g.points].every(Number.isFinite));

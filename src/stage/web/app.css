@@ -79,12 +79,20 @@ header .filters button {height:27px; padding-inline:9px}
 .is-adding #board-guide {color:#cfe6ff; background:#182e4c; border-color:#385d8c; padding-right:6px}
 #queue-done {pointer-events:auto; background:#2d5790; border-color:#4271ae}
 #toast {top:auto!important; bottom:28px; pointer-events:none}
-.route-arrow, .route-label {pointer-events:none}
-.route-arrow path {stroke:#539ffc; stroke-width:2.25; fill:none}
+.route-arrow, .route-label {cursor:pointer; outline:none}
+.route-line {stroke:#539ffc; stroke-width:2.25; fill:none}
+.route-tip {fill:#65b1ff}
+.route-hit {stroke:transparent; stroke-width:15; fill:none; stroke-linecap:round; pointer-events:stroke; vector-effect:non-scaling-stroke}
 .route-label rect {fill:#193868; stroke:#65abff; stroke-width:1.2}
 .route-label text {fill:#e4f2ff; font:600 12px system-ui,sans-serif; text-anchor:middle}
-.route-arrow.current path {stroke:#8cc8ff; stroke-width:3.25}
+.route-label.route-entry rect {fill:#2d72d5}
+.route-label.route-entry path {fill:white}
+.route-arrow.current .route-line {stroke:#8cc8ff; stroke-width:3.25}
 .route-label.current rect {fill:#2d72d5; stroke:#acd6ff}
+.route-arrow:hover .route-line {stroke:#c1e2ff; stroke-width:3.5}
+.route-arrow:hover .route-tip {fill:#c1e2ff}
+.route-label:is(:hover,:focus-visible) rect {fill:#347ee3; stroke:#d3eaff; stroke-width:2}
+#graphwrap.over-route:not(.drag):not(.selecting) {cursor:pointer}
 
 /* 播放列表 */
 #queue {display:flex; flex-direction:column; flex:none; width:clamp(248px,21vw,324px);
@@ -98,10 +106,11 @@ header .filters button {height:27px; padding-inline:9px}
 #queue-add:hover {border-color:#699cdb}
 #queue-hint, #queue-status {font-size:11.5px; color:var(--quiet); overflow-wrap:anywhere}
 #queue-hint {padding:9px 4px 11px}
-#queue-items {list-style:none; flex:1; overflow:auto; margin:0 -7px; padding:0 6px; scrollbar-width:thin; scrollbar-color:#394357 transparent; overscroll-behavior:contain}
+#queue-items {display:flex; flex-direction:column-reverse; list-style:none; flex:1; overflow:auto; margin:0 -7px; padding:0 6px;
+              scrollbar-width:thin; scrollbar-color:#394357 transparent; overscroll-behavior:contain}
 #queue-items:empty {border-top:1px solid var(--line)}
 #queue-items:empty::after {content:'暂无播放项'; text-align:center; display:block; color:var(--dim); margin-top:36px}
-.queue-row {display:flex; gap:3px; align-items:center; position:relative; margin:0 0 5px; padding:5px 4px 5px 0;
+.queue-row {display:flex; flex:none; gap:3px; align-items:center; position:relative; margin:0 0 5px; padding:5px 4px 5px 0;
             border:1px solid #292f3e; background:#1c202b; border-radius:8px}
 .queue-row:hover {border-color:#44536b}
 .queue-row.current {background:#1c3354; border-color:#528de4}
@@ -127,7 +136,11 @@ header .filters button {height:27px; padding-inline:9px}
 .queue-foot {padding:12px 0; border-top:1px solid var(--line)}
 #queue-status {margin-bottom:9px; font-variant-numeric:tabular-nums}
 .queue-controls button {justify-content:center; height:35px; padding-inline:10px}
-#queue-play {flex:1}
+#queue-play, #queue-pause {flex:1}
+.playing #queue-play {background:#60343e; color:#ffe1e6; border-color:#955061}
+.playing #queue-play:hover {background:#783947}
+.playing #queue-pause {border-color:#41689d; color:#d0e5ff; background:#22385b}
+.playing #queue-pause:hover {background:#2a4772}
 .playing #queue-status {color:#a0cbff}
 .playing #ptitle {color:#b4d8ff}
 .custom #panel {max-width:calc(100% - 280px)}
@@ -174,12 +187,16 @@ body:not(.picking) .source-only, .picking :is(#board-tools,#board-save,#layout-m
 #source-clear {padding:4px; font-size:11.5px}
 #source-items {overflow:auto; flex:1; margin:0 -6px; overscroll-behavior:contain; border-block:1px solid var(--line);
                scrollbar-width:thin; scrollbar-color:#394357 transparent}
-.source-row {padding:0 6px; border-bottom:1px solid #252c39; gap:10px; border-left:2px solid transparent}
+.source-row {padding:0 6px; border-bottom:1px solid #252c39; gap:8px; border-left:2px solid transparent; cursor:pointer}
 .source-row:hover {background:#202a39}
 .source-row:has(input:checked) {background:#172d29; border-left-color:#48b38a}
 #source-items .source-row.current {background:#1d324e; border-left-color:#6daaff}
 button.source-copy {flex:1; text-align:left; border:0; padding:9px 0; border-radius:0; background:transparent}
 button.source-copy:not(:disabled):hover {background:transparent}
+.source-row-play {align-self:flex-start; flex:none; width:25px; height:25px; border-radius:50%; margin-top:7px;
+                  background:#203553; border-color:#3a5982; color:#a5caff}
+.source-row-play .ico {width:13px; height:13px}
+.source-row-play:not(:disabled):hover {color:#fff; border-color:#8bc1ff; background:#275998}
 .source-copy strong {font-size:12.5px; color:#e5ebf7}
 .source-copy small {font-size:11.5px; margin:3px 0; color:#aab4c6}
 .source-copy mark, .source-dialogue mark {color:#ffe1a6; background:#58412c; border-radius:2px}
@@ -207,14 +224,20 @@ button.source-copy:not(:disabled):hover {background:transparent}
 .picking .node:hover rect {stroke:var(--blue)}
 .picking .node .nid {fill:#7385a2}
 .picking .node.picked:not(.sel) rect {stroke:#57cb9a; stroke-width:2}
-.picking .node .source-mark circle {fill:#1f304b; stroke:#6b96cf; stroke-width:1.2}
+.picking .node .source-mark {display:none; pointer-events:none}
+.picking .node:is(.picked,.in-board) .source-mark {display:block}
+.picking .node .source-mark circle {stroke-width:1.2}
 .picking .node .source-mark path {fill:none; stroke:#cde2ff; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round}
 .picking .node.picked .source-mark circle {fill:#216345; stroke:#6ae6ac}
 .picking .node.in-board .source-mark circle {fill:#252d39; stroke:#8a99b0}
 .picking .node.in-board .source-mark path {stroke:#9facc2}
-.picking .node.in-board .source-mark {cursor:default}
-.picking .node:not(.in-board) .source-mark:hover circle {stroke:#fff; stroke-width:2.2}
-#root.overview .source-mark {display:none}
+.picking .node.in-board {cursor:default}
+.source-play {cursor:pointer; outline:none}
+.source-play circle {fill:#1e3657; stroke:#73adf8; stroke-width:1.2}
+.source-play path {fill:#c5e1ff; pointer-events:none}
+.source-play:is(:hover,:focus-visible) circle {fill:#326ac1; stroke:#b1d6ff; stroke-width:2}
+.source-play:is(:hover,:focus-visible) path {fill:#fff}
+#root.overview :is(.source-mark,.source-play) {display:none}
 @media(max-width:1330px) {
   header .tabs {gap:6px; padding-inline:10px}
   header .tabs button {padding-inline:7px}

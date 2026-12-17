@@ -157,7 +157,8 @@
     show: showBoard,
     canBrowse: function () { return !!state.custom && !state.busy && !cancelLayout; },
     beginPicker: beginPicker, endPicker: endPicker,
-    preview: select, markSource: markSource,
+    preview: function (id) { select(id, 'preview'); },
+    locate: locateSource, markSource: markSource,
     filterSource: function (filter, ids, hit) {
       state.filter = filter;
       state.picking.matches = ids;
@@ -174,9 +175,13 @@
     current: function () { return state.sel; },
     selection: function () { return state.selectedCards; },
     selectedIds: function () { return Array.from(state.selectedCards, locationId); },
-    play: function (id) { select(id, true); },
+    play: function (id) { select(id, 'playlist'); },
     pause: setPreviewPaused, close: closePreview, end: endPlaylist,
-    edges: renderEdges, highlight: highlightRoute, toast: toast
+    edges: function () {
+      renderEdges();
+      if (state.custom && state.view.auto) fit(false);
+    },
+    highlight: highlightRoute, toast: toast
   });
 
   function locationId(id) {
@@ -300,6 +305,16 @@
       scheduleGraphFrame();
     }
   }
+
+  function playArrow(e) {
+    var target = e.target.closest('.route-arrow,.route-label');
+    if (!state.custom || !target || e.ctrlKey || suppressCardClick) return;
+    if (e.type === 'keydown' && (e.repeat || (e.key !== 'Enter' && e.key !== ' '))) return;
+    e.preventDefault();
+    boards.start(Number(target.dataset.order));
+  }
+  edgeLayer.addEventListener('click', playArrow);
+  edgeLayer.addEventListener('keydown', playArrow);
 
   // ------------------------------------------------------------ 数据
   function load() {
@@ -1395,10 +1410,21 @@
     edgeRaster = fullOverview = null;
     state.incidentEdges = {};
     if (state.custom) {
-      var place = state.custom.playlist.length > 1 && StageCustom.labelPlacer(state.vis, sx, sy, NW);
+      var place = state.custom.playlist.length > 1 ? StageCustom.labelPlacer(state.vis, sx, sy, NW) : null;
       var labels = document.createDocumentFragment();
-      StageCustom.routes(state.custom.playlist).forEach(function (route) {
-        var edge = { route: route, from: state.byId[route.from], to: state.byId[route.to] };
+      var routes = StageCustom.routes(state.custom.playlist);
+      if (routes.length) {
+        // 下方已有竖线连到第一张卡时，入口稍向左让开，保留两个独立的点击目标。
+        var first = state.byId[routes[0].to];
+        var occupied = routes.some(function (route) {
+          if (!route.order || (route.from !== first.id && route.to !== first.id)) return false;
+          var other = state.byId[route.from === first.id ? route.to : route.from];
+          return sy(other) > sy(first) && Math.abs(sx(other) - sx(first)) < NW / 2;
+        });
+        if (occupied) routes[0].lane = -50;
+      }
+      routes.forEach(function (route) {
+        var edge = { route: route, from: route.from === null ? null : state.byId[route.from], to: state.byId[route.to] };
         if (!largeGraph) {
           edge.element = StageCustom.createArrow(el, route);
           edgeLayer.appendChild(edge.element);
@@ -1406,6 +1432,7 @@
         }
         positionEdge(edge, place);
         new Set([route.from, route.to]).forEach(function (id) {
+          if (id === null) return;
           (state.incidentEdges[id] || (state.incidentEdges[id] = [])).push(edge);
         });
         graphEdges.push(edge);
@@ -1464,6 +1491,7 @@
 
   function render() {
     root.innerHTML = '';
+    graphwrap.classList.remove('over-route');
     graphCards = [];
     clearTimeout(graphMotionTimer);
     graphMoving = false;
@@ -1504,10 +1532,10 @@
     g.classList.toggle('in-board', status === 'in-board');
     var nid = state.groups[card.id] && g.querySelector('.nid');
     if (nid) nid.textContent = locationId(card.id);
-    var mark = g.querySelector('.source-mark');
-    mark.querySelector('path').setAttribute('d', status ? 'M-4 0L-1 3L4 -3' : 'M-4 0H4 M0 -4V4');
-    mark.querySelector('title').textContent = locationId(card.id) + ' · ' +
-      (status === 'in-board' ? '已在图中' : status ? '取消选中' : '选中此节点');
+    var play = g.querySelector('.source-play');
+    var label = '播放 ' + locationId(card.id);
+    play.querySelector('title').textContent = label;
+    play.setAttribute('aria-label', label);
   }
 
   function markSource(ids) {
@@ -1579,7 +1607,8 @@
       tid.setAttribute('x', state.custom ? 9 : choice ? 4 : NW + 7);
       tid.setAttribute('y', state.custom ? 62 : choice ? -5 : nh(n) / 2 + 3);
       tid.setAttribute('class', 'nid');
-      tid.textContent = state.custom ? cut(n.id, 23) : state.picking && grp ? grp.sel : n.id;
+      tid.textContent = state.custom ? cut(n.id, 23) :
+        state.picking && choice ? cardLabel(locationId(n.id), 9, NW - 30) : state.picking && grp ? grp.sel : n.id;
       g.appendChild(tid);
 
       if (grp) {
@@ -1610,7 +1639,7 @@
         grp.picker = sel;
         sel.addEventListener('change', function (ev) {
           ev.stopPropagation();
-          if (state.picking) return select(this.value);
+          if (state.picking) return locateSource(this.value);
           syncLocation(this.value);
           var active = state.byId[state.sel];
           if (active && n.source.hasChoices && state.repOf[active.unit] === n.unit) {
@@ -1637,7 +1666,8 @@
       ev.stopPropagation();
       if (ev.ctrlKey || suppressCardClick) return;
       if (card.dragged) return;
-      select(grp ? grp.sel : n.id);
+      if (state.picking) boards.pickNodes([locationId(card.id)]);
+      else select(grp ? grp.sel : n.id);
     });
     g.addEventListener('mousedown', function (ev) {
       if (ev.button !== 0 || ev.ctrlKey || state.picking) return;
@@ -1647,17 +1677,32 @@
     });
     card.element = g;
     if (state.picking) {
-      var mark = el('g'), circle = el('circle');
+      var mark = el('g'), circle = el('circle'), check = el('path');
       mark.setAttribute('class', 'source-mark');
       mark.setAttribute('transform', 'translate(' + (NW - 14) + ',13)');
       circle.setAttribute('r', 9);
-      mark.append(circle, el('path'), el('title'));
-      mark.addEventListener('mousedown', function (ev) { ev.stopPropagation(); });
-      mark.addEventListener('click', function (ev) {
+      check.setAttribute('d', 'M-4 0L-1 3L4 -3');
+      mark.append(circle, check);
+      // 整个播放键放在顶边外侧，横向紧靠的选项卡之间也不会抢占点击区域。
+      var play = el('g'), bg = el('circle'), triangle = el('path');
+      play.setAttribute('class', 'source-play');
+      play.setAttribute('transform', 'translate(' + (NW - 11) + ',-14)');
+      play.setAttribute('role', 'button');
+      play.setAttribute('tabindex', '0');
+      bg.setAttribute('r', 10);
+      triangle.setAttribute('d', 'M-3 -4.5L4.5 0L-3 4.5Z');
+      play.append(bg, triangle, el('title'));
+      play.addEventListener('mousedown', function (ev) { ev.stopPropagation(); });
+      play.addEventListener('click', function (ev) {
         ev.stopPropagation();
-        boards.pickNodes([locationId(card.id)]);
+        if (!suppressCardClick) select(locationId(card.id), 'preview');
       });
-      g.appendChild(mark);
+      play.addEventListener('keydown', function (ev) {
+        if (ev.repeat || (ev.key !== 'Enter' && ev.key !== ' ')) return;
+        ev.preventDefault();
+        select(locationId(card.id), 'preview');
+      });
+      g.append(mark, play);
       updateSourceMark(card);
     }
     cardLayer.appendChild(g);
@@ -1692,11 +1737,11 @@
     var marker = card.entry ? ENTRY_MARKER_OFFSET + ENTRY_MARKER_RADIUS + 1 : 0;
     var choice = n.source && n.source.choiceParent;
     var right = left + (choice ? Math.max(NW, 4 + n.id.length * 9) : NW + 7 + n.id.length * 9);
-    card.graphBounds = [left, top - (choice ? 16 : 0), right, top + card.cardHeight + marker];
+    card.graphBounds = [left, top - (state.picking ? 26 : choice ? 16 : 0), right, top + card.cardHeight + marker];
   }
 
   function positionEdge(edge, place) {
-    var a = edge.from, b = edge.to;
+    var a = edge.from || edge.to, b = edge.to;
     if (edge.route) {
       edge.shape = StageCustom.geometry(edge.route, sx(a), sy(a), sx(b), sy(b), NW);
       if (place) place(edge.shape);
@@ -2032,7 +2077,7 @@
     var edges = edgeIndex.query(left, top, right, bottom);
     edges.forEach(function (edge) {
       if (edge.route) {
-        StageCustom.drawArrow(edgeContext, edge, edge.route.order === boards.index + 1);
+        StageCustom.drawArrow(edgeContext, edge, edge.route.order === boards.index);
         return;
       }
       var style = edge.style;
@@ -2087,6 +2132,35 @@
       if (x <= card.graphBounds[0] + NW && y >= card.top && y <= card.top + card.cardHeight &&
           (!hit || hit.order < card.order)) hit = card;
     });
+    return hit;
+  }
+
+  // 大图的箭头画在 Canvas 上。只对指针附近的曲线做命中检测，编号优先于穿过它的线。
+  function canvasRoute(e) {
+    if (!largeGraph || !state.custom || !graphEdges.length || e.target.closest('.node')) return null;
+    var rect = graphwrap.getBoundingClientRect(), v = state.view;
+    var x = (e.clientX - rect.left - v.x) / v.k, y = (e.clientY - rect.top - v.y) / v.k;
+    var radius = Math.max(6, Math.min(20, 7 / v.k));
+    var nearby = edgeIndex.query(x - radius, y - radius, x + radius, y + radius);
+    if (!nearby.length) return null;
+    for (var i = nearby.length - 1; i >= 0; --i) {
+      var shape = nearby[i].shape;
+      if (Math.abs(x - shape.label[0]) <= shape.size / 2 && Math.abs(y - shape.label[1]) <= 12) return nearby[i].route;
+    }
+    edgeContext.save();
+    edgeContext.setTransform(1, 0, 0, 1, 0, 0);
+    edgeContext.setLineDash([]);
+    edgeContext.lineWidth = radius * 2;
+    edgeContext.lineCap = 'round';
+    var hit = null;
+    for (var j = nearby.length - 1; j >= 0; --j) {
+      var p = nearby[j].shape.points;
+      var path = new Path2D();
+      path.moveTo(p[0], p[1]);
+      path.bezierCurveTo(p[2], p[3], p[4], p[5], p[6], p[7]);
+      if (edgeContext.isPointInStroke(path, x, y)) { hit = nearby[j].route; break; }
+    }
+    edgeContext.restore();
     return hit;
   }
 
@@ -2345,6 +2419,11 @@
   (function () {
     var drag = null;
     var wrap = graphwrap;
+    wrap.addEventListener('mousemove', function (e) {
+      if (!drag && largeGraph && state.custom && graphEdges.length) {
+        wrap.classList.toggle('over-route', !e.ctrlKey && !overviewCard(e) && !!canvasRoute(e));
+      }
+    });
     wrap.addEventListener('mousedown', function (e) {
       if (e.button !== 0) return;
       var hit = overviewCard(e);
@@ -2361,7 +2440,8 @@
         wrap.classList.add('selecting');
         return;
       }
-      drag = { x: e.clientX, y: e.clientY, vx: state.view.x, vy: state.view.y, panned: false, hit: hit };
+      drag = { x: e.clientX, y: e.clientY, vx: state.view.x, vy: state.view.y, panned: false, hit: hit,
+        route: canvasRoute(e) };
       wrap.classList.add('drag');
     });
 
@@ -2430,14 +2510,16 @@
           setSelectedCards(drag.selection);
         }
       }
-      if (drag.selection || (state.picking && drag.panned)) {
+      if (drag.selection || drag.panned) {
         // 鼠标释放后浏览器仍会派发 click，避免打开刚多选或拖动过的节点。
         suppressCardClick = true;
         setTimeout(function () { suppressCardClick = false; }, 0);
       } else if (state.picking) {
-        if (drag.hit && !dragThresholdReached(e)) select(locationId(drag.hit.id));
+        if (drag.hit && !dragThresholdReached(e)) boards.pickNodes([locationId(drag.hit.id)]);
+      } else if (drag.route && !dragThresholdReached(e) && wrap.contains(e.target)) {
+        boards.start(drag.route.order);
       } else if (!drag.panned && !dragThresholdReached(e) && !e.ctrlKey &&
-                 wrap.contains(e.target) && !e.target.closest('.node')) {
+                 wrap.contains(e.target) && !e.target.closest('.node,.route-arrow,.route-label')) {
         setSelectedCards(new Set());
       }
       endDrag();
@@ -2501,9 +2583,17 @@
     });
   }
 
+  function locateSource(id) {
+    if (!state.picking || !state.byId[id]) return;
+    syncLocation(id);
+    state.view.k = Math.max(1, state.view.k);
+    centerOn(state.byId[id]);
+  }
+
   // id 可以是「合并卡里选中的那一处」（hidden 节点）：面板/回放用它，
   // 高亮和镜头落到它的代表卡上。
-  function select(id, fromList) {
+  function select(id, mode) {
+    var fromList = mode === 'playlist';
     var n = state.byId[id];
     if (!n) {
       state.sel = id;
@@ -2538,7 +2628,7 @@
     if (state.picking) boards.sourcePreview(id);
     // 先把节点塞给预览引擎，再挪镜头：centerOn 会触发整张 SVG 重排，
     // 同步做会把引擎发回来的第一句消息拖后几百毫秒。
-    goTo(n.id, state.conditionPreview());
+    goTo(n.id, state.conditionPreview(), mode === 'preview');
     setTimeout(function () {
       if (state.sel !== id || state.byId[id] !== n) return;
       // 连播时尽量保持画布稳定。只有当前卡片离开视口时才跟随。
@@ -2843,45 +2933,51 @@
     }
   }
 
-  function goTo(id, preview) {
+  function goTo(id, preview, autoplay) {
     var f = $('#player');
     clearTimeout(endNotice);
     var request = Object.assign({}, preview, {
       requestId: ++previewRequest, independent: !!state.custom,
       playlist: boards.index >= 0, nextId: boards.nextId
     });
+    previewPlaying = !!autoplay;
     if (state.booted && f.contentWindow && f.contentWindow.stageGo) {
       if (!request.playlist) {
         $('#pl').style.display = 'flex';
         $('#pl').textContent = '加载中…';
       }
-      f.contentWindow.stageGo(id, request.playlist, request);
+      f.contentWindow.stageGo(id, request.playlist || !!autoplay, request);
     } else {
-      pending = { id: id, preview: preview };
+      pending = { id: id, preview: preview, autoplay: autoplay };
       if (state.picking) {
         $('#pl').textContent = '引擎启动中…';
         $('#pl').style.display = 'flex';
       }
     }
+    syncPreviewControls();
   }
 
   var pending = null;
   var previewRequest = 0, endNotice;
-  var previewPaused = false;
+  var previewPaused = false, previewPlaying = false;
 
   function endPlaylist() {
     var w = $('#player').contentWindow;
     if (state.booted && w && w.stageEndPlaylist) w.stageEndPlaylist();
-    $('#play').classList.remove('on');
-    $('#play').textContent = '自动播放';
+    previewPlaying = false;
+    syncPreviewControls();
   }
 
   function syncPreviewControls() {
+    var queued = boards.index >= 0;
+    var playing = queued || previewPlaying;
+    $('#play').classList.toggle('on', playing);
+    $('#play').textContent = playing ? '停止' : '播放';
+    $('#play').disabled = !queued && ((!state.booted && !pending) || (previewPaused && !playing));
     $('#pause').textContent = previewPaused ? '继续' : '暂停';
-    $('#pause').disabled = !state.booted;
+    $('#pause').disabled = !queued && !state.booted;
     $('#prev').disabled = previewPaused;
     $('#next').disabled = previewPaused;
-    $('#play').disabled = previewPaused;
   }
 
   function setPreviewPaused(paused) {
@@ -2947,7 +3043,7 @@
       setPreviewPaused(previewPaused);
       $('#pl').style.display = 'flex';
       $('#pl').textContent = pending ? '载入节点…' : '选择一个节点';
-      if (pending) { goTo(pending.id, pending.preview); pending = null; }
+      if (pending) { goTo(pending.id, pending.preview, pending.autoplay); pending = null; }
       return;
     }
     if (d.kind === 'ready') {
@@ -2974,8 +3070,8 @@
     }
     if (d.kind === 'end') {
       if (boards.advance()) return;
-      $('#play').classList.remove('on');
-      $('#play').textContent = '自动播放';
+      previewPlaying = false;
+      syncPreviewControls();
       // 停在最后一句下面的「本节点结束」占位块上
       highlight(typeof d.line === 'number' ? d.line : (state.curLine || 0));
       $('#pl').style.display = 'flex';
@@ -2990,12 +3086,15 @@
       return;
     }
     if (d.kind === 'play') {
-      $('#play').classList.toggle('on', !!d.playing);
-      $('#play').textContent = d.playing ? '停止' : '自动播放';
+      // 列表换项时引擎会短暂停播，两个控制区都按整张列表的状态显示。
+      previewPlaying = boards.index < 0 && !!d.playing;
+      syncPreviewControls();
       return;
     }
     if (d.kind === 'error') {
       boards.stop('播放中断 · ' + (state.sel || ''));
+      previewPlaying = false;
+      syncPreviewControls();
       $('#pl').style.display = 'none';
       $('#psub').textContent = '无法预览：' + (d.error || '未知');
     }
@@ -3102,20 +3201,26 @@
   $('#next').onclick = function () { var f = $('#player'); if (f.contentWindow && f.contentWindow.stageNext) f.contentWindow.stageNext(); };
   $('#prev').onclick = function () { var f = $('#player'); if (f.contentWindow && f.contentWindow.stagePrev) f.contentWindow.stagePrev(); };
   $('#play').onclick = function () {
+    if (boards.index >= 0) return boards.stopPlayback();
+    if (pending) {
+      previewPlaying = pending.autoplay = !previewPlaying;
+      syncPreviewControls();
+      return;
+    }
     var f = $('#player');
     if (!f.contentWindow || !f.contentWindow.stagePlay) return;
-    var on = !this.classList.contains('on');
-    this.classList.toggle('on', on);
-    this.textContent = on ? '停止' : '自动播放';
-    f.contentWindow.stagePlay(on);
+    previewPlaying = !previewPlaying;
+    syncPreviewControls();
+    f.contentWindow.stagePlay(previewPlaying);
   };
   $('#pause').onclick = function () { setPreviewPaused(!previewPaused); };
   function closePreview() {
     boards.stop();
     ++previewRequest;
     clearTimeout(endNotice);
-    setPreviewPaused(true);
+    previewPlaying = false;
     pending = null;
+    setPreviewPaused(true);
     $('#panel').classList.add('hide');
     setSelectedCards(new Set());
     state.sel = null;
