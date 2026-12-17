@@ -24,6 +24,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from . import custom_graphs
 from .bundle import (
     BUNDLE_FORMAT, BUNDLE_VERSION, graph_chunks, indexed_graph as _indexed_graph, read_bundle as _read_bundle,
 )
@@ -831,6 +832,14 @@ def read_conditions(game: dict | None) -> dict:
         return {}
 
 
+def save_custom_graphs(body: dict) -> bool:
+    with State.lock:
+        game = State.game
+        if not game or body.get("gameId") != game["id"]:
+            return False
+        return custom_graphs.save(stage_dir(game["www"]), State.index().nodes, body.get("document"))
+
+
 def save_condition(body: dict) -> bool:
     with State.lock:
         game = State.game
@@ -1160,7 +1169,7 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 return self._file(WEB / "index.html", "text/html; charset=utf-8")
-            if path in ("/app.js", "/gen.js", "/app.css"):
+            if path in ("/app.js", "/custom.js", "/gen.js", "/app.css"):
                 return self._file(WEB / path.lstrip("/"))
             if path == "/driver.js":
                 return self._file(DRIVER_JS, "application/javascript; charset=utf-8")
@@ -1171,6 +1180,8 @@ class Handler(SimpleHTTPRequestHandler):
                 if parse_qs(urlparse(self.path).query).get("view") == ["cards"]:
                     graph = _indexed_graph(graph, cards=True)
                     graph["savedPositions"] = read_positions(game)
+                    if game:
+                        graph["customGraphs"] = custom_graphs.read(stage_dir(game["www"]), index.nodes)
                 payload = {**graph, **index.layout, "stateParents": index.parents,
                            "conditions": read_conditions(game)}
                 if "linePool" not in graph and len(graph["nodes"]) > 2000:
@@ -1332,6 +1343,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json({"ok": save_condition(self._body_json())})
             if path == "/api/positions":
                 return self._json({"ok": save_positions(self._body_json())})
+            if path == "/api/custom-graphs":
+                return self._json({"ok": save_custom_graphs(self._body_json())})
             if path == "/api/view":
                 body = self._body_json()
                 layout = parse_qs(urlparse(self.path).query).get("layout", ["default"])[0]
