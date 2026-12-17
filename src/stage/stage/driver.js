@@ -133,6 +133,8 @@
   // ---------------------------------------------------------------- 通信
 
   function notify(kind, line) {
+    if (S.playlist && kind === 'line') S.nextAt = previewNow() + 2200;
+    if (S.playlist && S.playing && (kind === 'end' || kind === 'error')) play(false);
     trace('notify:' + kind + (line === undefined ? '' : '@' + line));
     // line 可以显式给：报 end 的时候界面要停在「本节点结束」那个占位块上
     // （它的下标是 lines.length，比最后一句大 1）
@@ -151,6 +153,7 @@
       {
         type: 'stage',
         kind: kind || 'update',
+        requestId: S.requestId,
         node: S.node ? S.node.id : null,
         line: ln,
         total: S.lines.length,
@@ -603,7 +606,7 @@
       if (S.step || cmd.stageChoice) {
         S.ff = false;
         S.step = false;
-        if (S.playing) play(false);
+        if (S.playing && !S.playlist) play(false);
       }
       if (!cmd.stageChoice || it !== S.active) return;
       var node = S.node, tok = S.tok, original = $gameMessage._choiceCallback;
@@ -618,7 +621,7 @@
           it._index = it._list.length;
         }
         if (target) window.parent.postMessage({
-          type: 'stage', kind: 'choice', node: node.id, target: target
+          type: 'stage', kind: 'choice', node: node.id, target: target, requestId: S.requestId
         }, '*');
       });
     }
@@ -1384,7 +1387,8 @@
     if (S.unit && S.unit.id === node.id && S.unit.list) return S.unit.list;
     var page = pageListFor(node);
     if (!page) return null;
-    if (node.source.choice) {
+    // 独立预览保留拆分剧情时写入的 115（退出事件），不插入跳往其他节点的选项窗口。
+    if (node.source.choice && !S.independent) {
       var choice = { code: 102, indent: 0, parameters: node.source.choice.params, stageChoice: true };
       var at = node.source.choice.at;
       if (at == null) page = page.slice(0, -1).concat(choice, page[page.length - 1]);
@@ -1695,6 +1699,7 @@
     lockPreviewEvent(node);
     S.active = it;
     $gameMap._interpreter = it;
+    if (S.playlist) watchEnd();
 
     if (startCmd > 0) {
       S.phase = 'prefix';
@@ -1716,7 +1721,7 @@
         }, 0);
         return;
       }
-      setTimeout(function () { if (!S.waiting) notify('ready'); }, 400);
+      setTimeout(function () { if (S.node === node && !S.waiting && !S.done) notify('ready'); }, 400);
     }
   }
 
@@ -1750,7 +1755,7 @@
 
     var apply = function () {
       applySnapshot(node.state, function (prepErr) {
-        if (S.snapNode !== node.id) return;
+        if (S.node !== node || S.snapNode !== node.id) return;
         if (prepErr) {
           S.error = String(prepErr);
           notify('error');
@@ -1802,7 +1807,7 @@
         }
         if (!S.ff) {
           setTimeout(function () {
-            if (!S.ff && S.waiting) {
+            if (S.node === node && !S.ff && S.waiting) {
               S.waiting = false;
               notify('ready');
             }
@@ -1984,7 +1989,7 @@
     if (S.endTimer) clearInterval(S.endTimer);
     S.endTimer = setInterval(function () {
       var it = S.active;
-      if (S.paused || !it || S.phase !== 'node') return;
+      if (S.paused || !it || (S.phase !== 'node' && !(S.playlist && S.phase === 'legacy'))) return;
       if (!chainRunning(it)) {
         unlockPreviewEvent();
         clearInterval(S.endTimer);
@@ -2043,7 +2048,7 @@
         }
         // 页跑完了，但静态表里后面还有句子（都在别的分支里）：直接接着往下摆一句，
         // 别先弹「本节点结束」再让用户点第二次——那样看起来就是「节点走不到头」。
-        if (!S.previewRules && S.line < S.lines.length - 1 && S.endedAt !== S.line) {
+        if (!S.playlist && !S.previewRules && S.line < S.lines.length - 1 && S.endedAt !== S.line) {
           S.endedAt = S.line;
           S.done = false;
           trace('endadv@' + S.line);
@@ -2053,7 +2058,7 @@
         S.endedAt = null;
         notify('end', S.lines.length);
       }
-    }, 400);
+    }, S.playlist ? 40 : 400);
   }
 
   // 旧图缓存曾将透明度写入混合模式。无效值会使 PIXI 停止渲染。
@@ -2171,7 +2176,7 @@
       route.back[step] = S.line;
       applyState(step);
     } else {
-      if (S.playing) play(false);
+      if (S.playing && !S.playlist) play(false);
       stopReplay();
       hardClearMessage(true);
       route.prompt = step;
@@ -2285,7 +2290,7 @@
         // 但静态表里后面还有句子（都在别的条件分支里，这一遍没走到）：
         // 「下一句」就按剧本把它们一句句静态摆出来，别直接收尾——
         // 不然节点里明明还有 20 句，用户只能看到第 1 句（m3e36p0 就是这样）。
-        if (!S.previewRules && S.line < S.lines.length - 1) {
+        if (!S.playlist && !S.previewRules && S.line < S.lines.length - 1) {
           S.done = false;
           jump(S.line + 1);
           return;
@@ -2416,11 +2421,12 @@
       S.timer = null;
     }
     if (S.playing) {
-      var nextAt = previewNow() + 2200;
+      S.nextAt = previewNow() + 2200;
       S.timer = setInterval(function () {
-        if (S.paused || previewNow() < nextAt) return;
-        nextAt = previewNow() + 2200;
-        if (!S.node || (!S.route && S.line >= S.lines.length - 1)) {
+        if (S.paused || previewNow() < S.nextAt) return;
+        if (S.playlist && (S.loading || S.waiting || S.step || S.ff || (S.route && S.route.prompt))) return;
+        S.nextAt = previewNow() + 2200;
+        if (!S.node || (!S.playlist && !S.route && S.line >= S.lines.length - 1)) {
           play(false);
           return;
         }
@@ -2432,8 +2438,29 @@
 
   // ---------------------------------------------------------------- 对外
 
+  // 仅预读紧邻的下一项，不复用已经被解释器修改过的节点对象。
+  var prefetched = null;
+  function readNode(id) {
+    return fetch('/api/node/' + encodeURIComponent(id)).then(function (r) {
+      if (!r.ok) throw new Error('读取节点失败 ' + id + ' (' + r.status + ')');
+      return r.json();
+    });
+  }
+
+  function loadNode(id, preview) {
+    var upcoming = preview && preview.playlist && preview.nextId;
+    var ready = preview && preview.playlist && prefetched && prefetched.id === id ? prefetched.job : null;
+    prefetched = upcoming ? { id: upcoming, job: readNode(upcoming).catch(function () { return null; }) } : null;
+    if (!ready) return readNode(id);
+    return ready.then(function (node) {
+      // 生成引擎可能刚刚补齐子节点的入口状态。
+      return node && (node.state || !node.source.choiceParent) ? node : readNode(id);
+    });
+  }
+
   // 串行化：切地图切到一半又点了别的节点，直接排队，别让两次切换交叉
   function endGo() {
+    S.holdFrame = false;
     clearInterval(S.watchdog);
     S.watchdog = null;
     S.busy = false;
@@ -2452,21 +2479,28 @@
       return;
     }
     S.busy = true;
+    // 连播换地图时保留画布最后一帧，等新场景开始执行再恢复绘制。
+    S.holdFrame = !!(S.playlist && preview && preview.playlist && S.node);
     if (S.playing) play(false);
+    clearInterval(S.endTimer);
+    S.endTimer = null;
     clearInterval(S.watchdog);
     var deadline = previewNow() + 45000;
     S.watchdog = setInterval(function () {
       if (S.paused || previewNow() < deadline) return;
       trace('watchdog');
+      if (preview && preview.playlist) {
+        ++S.tok;
+        S.requestId = preview.requestId;
+        S.error = '加载节点超时';
+        notify('error');
+      }
       endGo();
     }, 250);
 
     S.tok = (S.tok || 0) + 1;
     var tok = S.tok;
-    fetch('/api/node/' + encodeURIComponent(nodeId))
-      .then(function (r) {
-        return r.json();
-      })
+    loadNode(nodeId, preview)
       .then(function (node) {
         if (!S.paused) return node;
         return new Promise(function (resolve) {
@@ -2475,6 +2509,10 @@
       })
       .then(function (node) {
         if (tok !== S.tok) return;
+        S.requestId = preview && preview.requestId;
+        S.playlist = !!(preview && preview.playlist);
+        S.independent = !!(S.playlist || (preview && preview.independent));
+        if (S.independent) S.liveChoice = null;
         S.node = node;
         S.lines = node.lines || [];
         S.route = null;
@@ -2490,6 +2528,7 @@
         S.posNode = null;
         S.unit = null;
         S.cur = null;
+        S.waiting = false;
         S.want = null;
         S.step = false;
         S.ff = false;
@@ -2512,7 +2551,7 @@
         if (S.liveChoice && S.liveChoice.parent === src.choiceParent && S.liveChoice.target === node.id) {
           node.state = S.liveChoice.state;
         } else S.liveChoice = null;
-        if (src.choiceParent && !node.state) {
+        if (src.choiceParent && !node.state && !(S.independent && src.segment)) {
           S.error = '选项前的场景尚未生成，请先生成父节点';
           notify('error');
           endGo();
@@ -2527,21 +2566,34 @@
         });
 
         var start = function () {
-          if (tok !== S.tok) return endGo();
+          if (tok !== S.tok) return;
           S.loading = false;
+          S.holdFrame = false;
+          // 后台还没生成分支入口时，用初始世界和本节点自己的指令段，避免继承列表上一项。
+          if (S.independent && src.map && src.choiceParent && !node.state && src.segment) {
+            $gameScreen.clear();
+            node.state = Object.assign(snap(), S.initialWorld);
+            node.state.sw = node.state.sw.slice();
+            (src.needs || []).forEach(function (id) { node.state.sw[Number(id)] = true; });
+          }
           // 进图期间点过的句子：直接从这里开始，别再播第一句再跳
           var line0 = S.pendingJump;
           S.pendingJump = null;
-          if (S.route && line0 == null) {
+          if (S.independent && S.mode === 'state' && !S.lines.length) {
+            S.done = true;
+            notify('end', 0);
+          } else if (S.route && line0 == null) {
             S.line = -1;
             staticStep(S.route.first);
           } else replay(line0 == null ? 0 : line0);
-          if (autoplay) play(true);
+          if (autoplay && !S.error && !S.done) play(true);
           endGo();
         };
         // 不管有没有快照，都先规规矩矩把地图进对——冷启动时地图还是 0，
         // 直接摆快照会和启动流程自己那次进图打架，最后停在起始地图上。
-        if (src.choiceParent && node.state) {
+        if (S.playlist && src.map && node.state && node.state.m === src.map && mapSceneReady(src.map)) {
+          start();
+        } else if (src.choiceParent && node.state) {
           if (src.commonId) S.previewRules = S.previewRules || {};
           if (mapSceneReady(node.state.m)) start();
           else enterMap(node.state.m, 0, node.state.p[0], node.state.p[1], [], start, tok, function (why) {
@@ -2581,6 +2633,8 @@
         }
       })
       .catch(function (e) {
+        if (tok !== S.tok) return;
+        S.requestId = preview && preview.requestId;
         S.loading = false;
         S.error = String(e);
         notify('error');
@@ -3160,12 +3214,12 @@
     if (typeof Graphics._canRender === 'function') {
       var canRender = Graphics._canRender;
       Graphics._canRender = function () {
-        return !S.paused && renderEnabled && canRender.apply(this, arguments);
+        return !S.paused && !S.holdFrame && renderEnabled && canRender.apply(this, arguments);
       };
     } else if (typeof Graphics.render === 'function') {
       var render = Graphics.render;
       Graphics.render = function () {
-        if (renderEnabled) return render.apply(this, arguments);
+        if (renderEnabled && !S.holdFrame) return render.apply(this, arguments);
         this._skipCount = 0;
         this._rendered = false;
         this.frameCount++;
@@ -3203,6 +3257,12 @@
   window.stagePrev = prev;
   window.stageJump = jump;
   window.stagePlay = play;
+  window.stageEndPlaylist = function () {
+    prefetched = null;
+    S.playlist = false;
+    if (S.playing) play(false);
+    if (S.pending && S.pending.preview && S.pending.preview.playlist) S.pending = null;
+  };
   window.stageState = function () {
     return { node: S.node && S.node.id, line: S.line, total: S.lines.length, mode: S.mode };
   };
