@@ -217,20 +217,65 @@
     font-size:17px;color:#cfe0ff;pointer-events:none}
   #dropveil.show{display:flex}
 </style>
+<link rel="stylesheet" href="/app.css?v=1">
 </head>
 <body>
+<svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-map" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="6" rx="2"/><path d="M12 9v4M5 16v-3h14v3"/><rect x="2" y="16" width="6" height="5" rx="1.5"/><rect x="16" y="16" width="6" height="5" rx="1.5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.1m6.9 0h.1m6.9 0h.1" stroke-width="4"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></symbol>
+  <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/><rect x="8" y="9" width="8" height="6" rx="1"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h6v6H4zm10 0h6v6h-6zM4 14h6v6H4zm10 0h6v6h-6z"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M4 6h16M4 12h9M4 18h7m5-6v8l6-4z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4v16l14-8z" fill="currentColor"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path d="M5 5v14l11-7z" fill="currentColor"/><path d="M19 5v14"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-grip" viewBox="0 0 24 24"><path d="M9 6h.1M15 6h.1M9 12h.1M15 12h.1M9 18h.1M15 18h.1" stroke-width="3"/></symbol>
+</svg>
 <header>
-  <h1>剧情节点图</h1>
-  <span class="meta" id="meta"></span>
-  <span class="genbar" id="genbar"></span>
-  <button id="bgbtn" title="显示/隐藏后台生成的画面">后台画面</button>
-  <span class="sp"></span>
-  <input class="q" id="q" placeholder="搜索标题 / 台词 / 节点id（如 m3e35p4），回车跳转">
+  <div class="titlebar">
+    <h1><svg class="ico"><use href="#i-map"/></svg>剧情节点图</h1>
+    <span class="meta" id="meta"></span>
+    <div id="bar">
+      <span class="path" id="barpath"></span>
+      <span class="tag" id="bartag"></span>
+    </div>
+    <span class="genbar" id="genbar"></span>
+    <button id="bgbtn" title="显示/隐藏后台生成的画面">后台画面</button>
+    <button id="closegraph" class="plain" title="关掉当前剧情图，回到首页"><svg class="ico"><use href="#i-close"/></svg>关闭剧情图</button>
+  </div>
   <div class="tabs">
-    <button id="f-all" class="on">全部</button>
-    <button id="f-scene">有图</button>
-    <button id="f-branch">分支点</button>
-    <div class="edge-tools">
+    <div class="tool-group">
+      <select id="board-switch" aria-label="切换节点图" disabled><option value="">初始节点图</option></select>
+      <button id="board-create" title="新建空白自定义节点图" disabled><svg class="ico"><use href="#i-plus"/></svg>新建图</button>
+      <details class="custom-only" id="board-options">
+        <summary class="icon-btn" title="管理当前节点图" aria-label="管理当前节点图"><svg class="ico"><use href="#i-more"/></svg></summary>
+        <div class="board-menu">
+          <button id="board-rename">重命名</button>
+          <button id="board-delete">删除此图</button>
+        </div>
+      </details>
+      <button id="send-selection" class="initial-only" disabled title="按住 Ctrl 点选或框选多个节点">加入自定义图</button>
+    </div>
+    <div class="tool-group custom-only">
+      <button id="board-add" class="primary"><svg class="ico"><use href="#i-plus"/></svg>添加节点</button>
+      <button id="board-remove" title="从本图移除选中的节点及其播放项（Delete）" disabled>移除选中</button>
+      <span id="board-save" role="status"></span>
+    </div>
+    <span class="sp"></span>
+    <label class="search-box"><svg class="ico"><use href="#i-search"/></svg><input class="q" id="q" type="search" aria-label="搜索当前图" placeholder="标题、台词或节点 ID" title="按回车定位节点"></label>
+    <div class="tool-group initial-only filters">
+      <button id="f-all" class="on">全部</button>
+      <button id="f-scene">有图</button>
+      <button id="f-branch">分支点</button>
+    </div>
+    <div class="tool-group">
+    <div class="edge-tools initial-only">
       <button id="edges-toggle" type="button" aria-controls="edge-settings" aria-expanded="false" disabled>连线管理</button>
       <section id="edge-settings" aria-label="连线管理" hidden>
         <table aria-label="各类连线的显示样式">
@@ -250,25 +295,53 @@
         </div>
       </section>
     </div>
-    <select id="layout-mode" aria-label="布局" disabled>
+    <select id="layout-mode" class="initial-only" aria-label="布局" disabled>
       <option value="simplified">绿线优先</option>
       <option value="page-first">紫线优先</option>
       <option value="default">默认布局</option>
     </select>
-    <button id="fit">适应窗口</button>
-    <button id="resetpos" title="清除手动拖动的位置，恢复自动布局并适应窗口" disabled>重置布局</button>
-    <button id="closegraph" title="关掉当前剧情图，回到首页">关闭剧情图</button>
+    <button id="fit" title="适应窗口" aria-label="适应窗口"><svg class="ico"><use href="#i-fit"/></svg><span>适应窗口</span></button>
+    <button id="resetpos" class="initial-only" title="清除手动拖动的位置，恢复自动布局并适应窗口" disabled>重置布局</button>
+    <button id="board-grid" class="custom-only" title="将本图节点重新排成网格"><svg class="ico"><use href="#i-grid"/></svg>整理布局</button>
+    </div>
+    <button id="queue-toggle" class="custom-only" aria-controls="queue" aria-expanded="true"><svg class="ico"><use href="#i-list"/></svg>播放列表</button>
   </div>
 </header>
 
 <main>
-  <div class="graph-column">
-    <div id="bar">
-      <span class="path" id="barpath"></span>
-      <span class="tag" id="bartag"></span>
+  <aside id="queue" class="custom-only" aria-label="播放列表">
+    <div class="queue-head">
+      <h2>播放列表 <span id="queue-count">0</span></h2>
+      <button class="icon-btn" id="queue-hide" title="收起播放列表" aria-label="收起播放列表"><svg class="ico"><use href="#i-close"/></svg></button>
     </div>
-
-      <div id="graphwrap"><canvas id="graph-edges" aria-hidden="true" hidden></canvas><svg id="graph"><g id="root"></g></svg><div id="graph-selection" aria-hidden="true" hidden></div></div>
+    <button id="queue-add" aria-pressed="false"><svg class="ico"><use href="#i-plus"/></svg><span>点选添加</span></button>
+    <div id="queue-hint"></div>
+    <ol id="queue-items" aria-label="播放顺序"></ol>
+    <div class="queue-foot">
+      <div id="queue-status" role="status"></div>
+      <div class="queue-controls">
+        <button id="queue-play" class="primary"><svg class="ico"><use href="#i-play"/></svg><span>播放全部</span></button>
+        <button id="queue-next" title="下一节点" aria-label="下一节点"><svg class="ico"><use href="#i-next"/></svg></button>
+        <button id="queue-stop" title="停止播放" aria-label="停止播放"><svg class="ico"><use href="#i-stop"/></svg></button>
+      </div>
+    </div>
+  </aside>
+  <div class="graph-column">
+    <div id="graphwrap">
+      <canvas id="graph-edges" aria-hidden="true" hidden></canvas>
+      <svg id="graph">
+        <defs><marker id="route-tip" viewBox="0 0 12 12" refX="11" refY="6" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto"><path d="M0 0L12 6L0 12Z" fill="#65b1ff"/></marker></defs>
+        <g id="root"></g>
+      </svg>
+      <div id="graph-selection" aria-hidden="true" hidden></div>
+    </div>
+    <div id="board-empty" hidden>
+      <svg class="ico"><use href="#i-map"/></svg>
+      <h2>从初始节点图添加节点</h2>
+      <p>每个节点独立播放，原图的连线会留在原图中。</p>
+      <button class="primary" id="board-first"><svg class="ico"><use href="#i-plus"/></svg>选择节点</button>
+    </div>
+    <div class="custom-only" id="board-guide"><span></span><button id="queue-done" hidden>完成</button></div>
   </div>
   <aside id="panel" class="hide">
     <div id="panel-grip" role="separator" aria-orientation="vertical" tabindex="0" aria-label="调整预览宽度" title="拖动调整预览宽度"></div>
@@ -285,11 +358,40 @@
       <button id="next">下一句 →</button>
       <button id="play">自动播放</button>
       <button id="pause" disabled>暂停</button>
+      <button id="queue-skip" hidden>下一节点</button>
       <button id="close">关闭</button>
     </div>
     <div id="text"></div>
   </aside>
 </main>
+
+<dialog id="board-dialog" aria-labelledby="board-title">
+  <form id="board-form">
+    <h2 id="board-title"></h2>
+    <label id="board-target-label">目标节点图<select id="board-target"></select></label>
+    <label id="board-name-label">节点图名称<input id="board-name" autocomplete="off" maxlength="60"></label>
+    <p id="board-note"></p>
+    <div class="dialog-foot"><button type="button" id="board-cancel">取消</button><button class="primary" id="board-confirm">创建</button></div>
+  </form>
+</dialog>
+<dialog id="source-dialog" aria-labelledby="source-title">
+  <div class="source-header">
+    <h2 id="source-title">从初始节点图添加</h2>
+    <button class="icon-btn" id="source-cancel" aria-label="取消"><svg class="ico"><use href="#i-close"/></svg></button>
+  </div>
+  <label class="search-box"><svg class="ico"><use href="#i-search"/></svg><input type="search" class="q" id="source-q" placeholder="搜索标题、台词或节点 ID" aria-label="在初始节点图中搜索" autofocus></label>
+  <div class="source-tools">
+    <label><input type="checkbox" id="source-all">全选本页</label>
+    <span id="source-total"></span>
+    <button id="source-prev">上一页</button><span id="source-page"></span><button id="source-next">下一页</button>
+  </div>
+  <div id="source-items"></div>
+  <div class="dialog-foot">
+    <button class="plain" id="source-clear">清空选择</button>
+    <span id="source-selected" role="status"></span>
+    <button class="primary" id="source-confirm">添加到图中</button>
+  </div>
+</dialog>
 
 <div id="empty">
   <div class="ezone" id="ezone">
@@ -310,6 +412,7 @@
 <div id="bgveil"></div>
 <div id="bgcap"></div>
 
-<script src="/app.js?v=54"></script>
+<script src="/custom.js?v=1"></script>
+<script src="/app.js?v=55"></script>
 </body>
 </html>

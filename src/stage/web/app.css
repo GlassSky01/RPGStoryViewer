@@ -1,0 +1,190 @@
+/* 图切换和编辑工具 */
+:root {color-scheme:dark; --blue:#69afff; --quiet:#a4afc2}
+[hidden], .symbols, body:not(.custom) .custom-only, .custom .initial-only {display:none!important}
+button, select, summary, input {font-family:inherit}
+button, summary, header select {white-space:nowrap}
+button:not(:disabled):hover, summary:hover {background-color:#252f41}
+button:focus-visible, summary:focus-visible, select:focus-visible {outline:2px solid var(--accent); outline-offset:2px}
+button.primary {background:#336fcf; border-color:#4785e7; color:#fff; font-weight:600}
+button.primary:not(:disabled):hover {background:#3e80e5}
+button.plain, .icon-btn {border-color:transparent; background:transparent; color:var(--quiet)}
+.ico {display:inline-block; width:16px; height:16px; flex:none; fill:none; stroke:currentColor;
+      stroke-width:1.8; stroke-linejoin:round; stroke-linecap:round; vertical-align:middle}
+.icon-btn {display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; padding:0; border-radius:6px; cursor:pointer}
+.icon-btn:not(:disabled):hover, button.plain:not(:disabled):hover {color:var(--fg); border-color:var(--line)}
+header {display:block; padding:0; background:#151820; z-index:6}
+.titlebar, header .tabs, .tool-group, .titlebar h1, header button, dialog button, #queue button, #board-empty button {
+  display:flex; align-items:center; gap:6px
+}
+.titlebar, header .tabs {padding:7px 14px; gap:12px}
+.titlebar {background:#101217; padding-block:5px; min-height:40px; gap:14px}
+.titlebar h1 {font-size:14px; white-space:nowrap; gap:8px}
+.titlebar h1 .ico {color:var(--blue); width:20px; height:20px}
+.titlebar .meta, #bar .path, header .genbar {white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0}
+.titlebar .meta {color:#aab4c6; flex:1 1 auto}
+header .genbar {flex:none; max-width:32vw}
+header .genbar:empty {display:none}
+#bar {border:none; background:transparent; flex:0 2 auto; min-width:0; padding:0; max-width:35vw}
+#bar .path {color:var(--dim); direction:rtl; text-align:left; unicode-bidi:plaintext}
+#bar .tag {white-space:nowrap}
+#closegraph {padding:4px 6px; margin-left:auto}
+#closegraph:hover {color:#ffabab}
+header .tabs {flex-wrap:wrap; gap:8px; border-top:1px solid #232836}
+.tool-group {gap:5px}
+header .tabs button, header .tabs select, #board-options summary {height:31px}
+header .tabs button {padding:4px 10px; justify-content:center}
+header .tabs select, #board-target {background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:7px; font-size:12px; padding:4px 7px}
+#board-switch {min-width:136px; width:clamp(136px,14vw,224px); font-weight:600; background-color:#202b3b; border-color:#364965; color:#cee5ff; cursor:pointer; text-overflow:ellipsis}
+#board-create {padding-left:7px}
+#board-options {position:relative}
+#board-options summary {width:26px; list-style:none}
+#board-options summary::-webkit-details-marker {display:none}
+.board-menu {position:absolute; top:calc(100% + 7px); right:0; z-index:3; padding:5px; min-width:128px;
+             border:1px solid #384359; border-radius:9px; background:var(--panel); box-shadow:0 8px 28px #0008}
+#board-options button {width:100%; justify-content:start; background:transparent; border:0}
+#board-options button:hover {background:#273143}
+#board-delete, #board-remove:not(:disabled):hover {color:#ff9c9c}
+#board-save {font-size:11px; margin-left:5px; color:var(--dim); white-space:nowrap}
+#board-save.failed {color:var(--warn)}
+#queue-toggle[aria-expanded="true"], #queue-add[aria-pressed="true"] {background:#1b3354; color:#b0d4ff; border-color:#416ca5}
+.search-box {position:relative; display:flex; align-items:center; color:var(--dim)}
+.search-box .ico {position:absolute; left:9px; pointer-events:none}
+.search-box input.q {padding:5px 7px 5px 30px; width:clamp(161px,15vw,240px); height:31px; background:#11141a; color:#edf1fb}
+.search-box input::placeholder {color:#8b93a7}
+.filters {gap:1px; padding:2px; background:#101319; border-radius:8px}
+.filters button {background:transparent; color:#abb4c4; border-color:transparent}
+header .filters button {height:27px; padding-inline:9px}
+.filters button.on {color:#c6dfff; border-color:#324c74; background:#1e3453}
+#edge-settings {z-index:3}
+
+/* 自定义画布 */
+.graph-column {position:relative; min-height:0}
+.custom #graphwrap {background-color:#101319; background-image:radial-gradient(#232a37 .85px,transparent 1px); background-size:20px 20px}
+.custom .node .nid {fill:#95accb; font:10px Consolas, monospace}
+.custom .node .idx {fill:#acb5c8; font-size:9.5px}
+.custom .node text {font-size:11px}
+.custom .node:hover rect {stroke:var(--blue)}
+.custom .node.sel rect {stroke:#69afff; stroke-width:2.4}
+.custom.is-adding .node {cursor:copy}
+.custom.is-adding .node:hover rect {fill:#182f4b; stroke-width:2px}
+#board-empty {position:absolute; inset:0; margin:auto; padding:22px; max-width:100%; width:max-content; height:max-content; text-align:center}
+#board-empty>.ico {padding:14px; width:64px; height:64px; color:#8cbbff; border:1px solid #334766; background:#1b283b; border-radius:18px}
+#board-empty h2 {font-size:17px; font-weight:600; margin:18px 0 6px}
+#board-empty p {color:var(--quiet); font-size:13px; margin:0 0 20px}
+#board-empty button {padding:8px 16px; margin:auto; font-size:13px}
+#board-guide {position:absolute; bottom:13px; max-width:calc(100% - 24px); margin:auto; left:0; right:0; width:max-content;
+  display:flex; align-items:center; gap:10px; padding:5px 12px; border-radius:10px; pointer-events:none;
+  background:#171b24ed; color:var(--quiet); border:1px solid var(--line); font-size:11.5px; text-align:center}
+.is-adding #board-guide {color:#cfe6ff; background:#182e4c; border-color:#385d8c; padding-right:6px}
+#queue-done {pointer-events:auto; background:#2d5790; border-color:#4271ae}
+#toast {top:auto!important; bottom:28px; pointer-events:none}
+.route-arrow, .route-label {pointer-events:none}
+.route-arrow path {stroke:#539ffc; stroke-width:2.25; fill:none}
+.route-label rect {fill:#193868; stroke:#65abff; stroke-width:1.2}
+.route-label text {fill:#e4f2ff; font:600 12px system-ui,sans-serif; text-anchor:middle}
+.route-arrow.current path {stroke:#8cc8ff; stroke-width:3.25}
+.route-label.current rect {fill:#2d72d5; stroke:#acd6ff}
+
+/* 播放列表 */
+#queue {display:flex; flex-direction:column; flex:none; width:clamp(248px,21vw,324px);
+        background:#161920; border-right:1px solid var(--line); padding:0 12px; min-height:0}
+.queue-head, .queue-controls, .source-header, .source-tools, .dialog-foot {display:flex; align-items:center; gap:8px}
+.queue-head, .source-header {justify-content:space-between}
+.queue-head {padding:13px 1px 10px 4px}
+.queue-head h2, dialog h2 {font-size:15px; margin:0; font-weight:600}
+#queue-count {font-size:11px; border-radius:12px; padding:2px 7px; color:#b0bdd4; background:#282e3a; margin-left:4px; font-variant-numeric:tabular-nums}
+#queue-add {height:34px; flex:none; justify-content:center; color:#a8ccff; background:#1a263a; border-color:#364c6d}
+#queue-add:hover {border-color:#699cdb}
+#queue-hint, #queue-status {font-size:11.5px; color:var(--quiet); overflow-wrap:anywhere}
+#queue-hint {padding:9px 4px 11px}
+#queue-items {list-style:none; flex:1; overflow:auto; margin:0 -7px; padding:0 6px; scrollbar-width:thin; scrollbar-color:#394357 transparent; overscroll-behavior:contain}
+#queue-items:empty {border-top:1px solid var(--line)}
+#queue-items:empty::after {content:'暂无播放项'; text-align:center; display:block; color:var(--dim); margin-top:36px}
+.queue-row {display:flex; gap:3px; align-items:center; position:relative; margin:0 0 5px; padding:5px 4px 5px 0;
+            border:1px solid #292f3e; background:#1c202b; border-radius:8px}
+.queue-row:hover {border-color:#44536b}
+.queue-row.current {background:#1c3354; border-color:#528de4}
+.queue-row.dragging {opacity:.4}
+.sorting .queue-row>* {pointer-events:none}
+.queue-row.before::before, .queue-row.after::after {content:''; position:absolute; left:0; right:0; height:2px; background:var(--blue)}
+.queue-row.before::before {top:-4px}
+.queue-row.after::after {bottom:-4px}
+.queue-row>.ico {cursor:grab; color:#737f95; width:17px; height:20px}
+.queue-row .item-title {display:block; min-width:0; flex:1; padding:2px 0; border:none; background:none; text-align:left; overflow:hidden}
+#queue button.item-title {gap:7px}
+#queue button.item-title:hover {background:none; color:#add3ff}
+.item-title .num {font-size:11px; line-height:21px; text-align:center; min-width:21px; padding:0 3px; border-radius:6px; color:#a4cbff; background:#273752; font-variant-numeric:tabular-nums}
+.current .num {background:#356fc3; color:white}
+.item-title>span:last-child, .source-copy {min-width:0; display:block}
+.item-title strong, .item-title small, .source-copy strong, .source-copy small {display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:500}
+.item-title small, .source-copy small {font-weight:400; color:var(--quiet); margin-top:2px; font-size:11px; line-height:16px}
+.queue-row .move-buttons {display:flex; flex-direction:column}
+.queue-row .icon-btn {width:22px; height:20px; border:0}
+.queue-row .icon-btn:disabled {opacity:.2}
+.queue-row .remove {height:26px}
+.queue-row .remove:hover {color:#ffadad; background:#48292f}
+.queue-foot {padding:12px 0; border-top:1px solid var(--line)}
+#queue-status {margin-bottom:9px; font-variant-numeric:tabular-nums}
+.queue-controls button {justify-content:center; height:35px; padding-inline:10px}
+#queue-play {flex:1}
+.playing #queue-status {color:#a0cbff}
+.playing #ptitle {color:#b4d8ff}
+.custom #panel {max-width:calc(100% - 280px)}
+
+/* 对话框 */
+dialog {padding:20px; color:var(--fg); background:#191d26; border:1px solid #364055; border-radius:14px;
+        box-shadow:0 22px 90px #0009; width:min(400px,94vw); max-height:92dvh}
+dialog::backdrop {background:#05070cb8}
+dialog h2 {font-size:16px}
+#board-form label {display:block; margin-top:16px; color:var(--quiet); font-size:12px}
+#board-name, #board-target {display:block; width:100%; padding:8px 10px; margin-top:6px; font-size:13px;
+  border:1px solid #384359; background:#10141d; color:var(--fg); border-radius:7px}
+#board-name:focus {outline:1px solid var(--accent)}
+#board-note {margin:12px 0; color:var(--quiet); overflow-wrap:anywhere}
+.dialog-foot {justify-content:flex-end; padding-top:14px}
+.dialog-foot button {padding:7px 16px; font-size:13px}
+#source-dialog[open] {display:flex; flex-direction:column; width:min(620px,95vw); height:min(680px,90dvh); overflow:hidden}
+#source-dialog .search-box {margin:14px 0 9px}
+#source-q {height:36px; font-size:13px; width:100%}
+.source-tools {padding:0 4px 10px; color:var(--quiet); flex-wrap:wrap; font-size:12px}
+.source-tools label, .source-row {display:flex; gap:8px; align-items:center; cursor:pointer}
+#source-dialog input[type=checkbox] {margin:0; width:15px; height:15px; flex:none; accent-color:#498bf5}
+#source-total {margin-right:auto}
+#source-page {font-variant-numeric:tabular-nums}
+#source-items {overflow:auto; flex:1; overscroll-behavior:contain; border-block:1px solid var(--line); scrollbar-width:thin}
+.source-row {padding:9px 6px 9px 4px; border-bottom:1px solid #252c39; gap:10px}
+.source-row:hover {background:#202a39}
+.source-row:has(input:checked) {background:#1d324e}
+.source-row:has(input:disabled) {opacity:.6; cursor:default}
+.source-row .source-copy {flex:1}
+.source-row .source-id {font:12px Consolas,monospace; color:#a6c8f4; max-width:42%; overflow-wrap:anywhere}
+.source-row .source-id small {display:block; text-align:right; font:11px system-ui; color:var(--ok)}
+#source-items p {text-align:center; padding:24px 0; color:var(--quiet)}
+#source-clear {margin-right:auto; padding-left:6px}
+#source-selected {color:#a6c8f4; margin-right:6px}
+@media(max-width:1330px) {
+  header .tabs {gap:6px; padding-inline:10px}
+  header .tabs button {padding-inline:7px}
+  #fit span {display:none}
+  #board-switch {width:146px}
+  .search-box input.q {width:164px}
+  #bar .path {max-width:19vw}
+}
+@media(max-width:1150px) {
+  #bar .path, header .sp {display:none}
+  #board-save:empty {display:none}
+  .custom #panel {width:clamp(310px,var(--panel-width,40vw),60vw)}
+}
+@media(max-width:920px) {
+  #bar.show {display:none}
+  .custom #panel {position:absolute; right:0; height:100%; z-index:2; max-width:80vw; width:min(var(--panel-width,390px),80vw)}
+  main {position:relative}
+  .titlebar {gap:7px}
+  #board-guide {font-size:11px}
+}
+@media(max-width:660px) {
+  .titlebar .meta {display:none}
+  .titlebar h1 {margin-right:auto}
+  .custom #queue {position:absolute; inset:0 auto 0 0; z-index:1; box-shadow:5px 0 18px #0004}
+  #board-guide {display:none}
+}

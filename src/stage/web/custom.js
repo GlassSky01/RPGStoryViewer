@@ -1,0 +1,773 @@
+/* 自定义节点图只保存原节点的 ID。列表位置才是播放项的身份，同一 ID 可出现任意次。 */
+(function () {
+  'use strict';
+  const CARD_HEIGHT = 72;
+  const STEP_X = 270, STEP_Y = 158;
+
+  function emptyGraph(id, name) {
+    return { id, name, nodes: [], positions: {}, playlist: [] };
+  }
+
+  function addNodes(graph, ids) {
+    const present = new Set(graph.nodes);
+    const added = [];
+    for (const id of ids) if (!present.has(id)) {
+      graph.nodes.push(id);
+      added.push(id);
+      present.add(id);
+    }
+    return added;
+  }
+
+  function removeNodes(graph, ids) {
+    const removed = new Set(ids);
+    graph.nodes = graph.nodes.filter(id => !removed.has(id));
+    graph.playlist = graph.playlist.filter(id => !removed.has(id));
+    removed.forEach(id => { delete graph.positions[id]; });
+  }
+
+  function moveItem(items, from, to) {
+    if (from === to || from < 0 || from >= items.length || to < 0 || to >= items.length) return false;
+    items.splice(to, 0, items.splice(from, 1)[0]);
+    return true;
+  }
+
+  // 缺少坐标的节点落在空的格子上。手动拖过的卡可能横跨多个格子。
+  function layout(graph, aspect, reset) {
+    const cols = Math.max(1, Math.ceil(Math.sqrt(graph.nodes.length * Math.max(0.6, Math.min(aspect, 2.4)) * STEP_Y / STEP_X)));
+    if (reset) graph.positions = {};
+    const occupied = new Set();
+    for (const [x, y] of Object.values(graph.positions)) {
+      for (let col = Math.ceil((x - 191) / STEP_X); col <= (x + 191) / STEP_X; ++col) {
+        for (let row = Math.ceil((y - 105) / STEP_Y); row <= (y + 105) / STEP_Y; ++row) {
+          if (col >= 0 && col < cols && row >= 0) occupied.add(row * cols + col);
+        }
+      }
+    }
+    let index = 0;
+    for (const id of graph.nodes) if (!graph.positions[id]) {
+      while (occupied.has(index)) ++index;
+      graph.positions[id] = [index % cols * STEP_X, Math.floor(index / cols) * STEP_Y];
+      ++index;
+    }
+    return graph.positions;
+  }
+
+  function matches(index, query) {
+    const q = query.trim().toLowerCase();
+    if (!q) return index.rows;
+    const bodies = index.bodies.map(body => body.includes(q));
+    const exact = [], prefix = [], rest = [];
+    for (const row of index.rows) {
+      if (row.id === q) exact.push(row);
+      else if (row.id.startsWith(q)) prefix.push(row);
+      else if (row.id.includes(q) || row.title.includes(q) || bodies[row.body]) rest.push(row);
+    }
+    return exact.concat(prefix, rest);
+  }
+
+  // 往返和重复播放共用一组曲线通道，每一段都有自己的箭头和起点序号。
+  function routes(playlist) {
+    const pairs = new Map(), result = [];
+    for (let i = 1; i < playlist.length; ++i) {
+      const from = playlist[i - 1], to = playlist[i];
+      const key = from < to ? from + '>' + to : to + '>' + from;
+      if (!pairs.has(key)) pairs.set(key, []);
+      const pair = pairs.get(key);
+      const route = { from, to, order: i, lane: pair.length };
+      pair.push(route);
+      result.push(route);
+    }
+    for (const pair of pairs.values()) for (const route of pair) {
+      if (route.from !== route.to) {
+        route.lane = (route.lane - (pair.length - 1) / 2) * (route.from < route.to ? 1 : -1);
+      }
+    }
+    return result;
+  }
+
+  // 返回三次贝塞尔曲线、编号中心和包围盒。SVG 与 Canvas 共用相同几何数据。
+  function geometry(route, x, y, x2, y2, width) {
+    const hw = width / 2 + 3, hh = CARD_HEIGHT / 2 + 3;
+    const dx = x2 - x, dy = y2 - y, len = Math.hypot(dx, dy);
+    let points;
+    if (route.from === route.to || len < 1) {
+      const side = route.lane % 2 ? 1 : -1;
+      const gap = 50 + Math.floor(Math.abs(route.lane) / 2) * 38;
+      const base = y + hh * side, peak = base + gap * side;
+      points = [x - 32, base, x - 70, peak, x + 70, peak, x + 32, base];
+    } else {
+      const horizontal = Math.abs(dx) * hh >= Math.abs(dy) * hw;
+      const far = horizontal ? Math.abs(dx) > STEP_X * 1.45 : Math.abs(dy) > STEP_Y * 1.45;
+      let offset = route.lane * 32;
+      // 跨越中间的卡片时，从卡片间隙绕过。
+      if (far && (Math.abs(dx) < 5 || Math.abs(dy) < 5)) {
+        offset += (offset >= 0 ? 1 : -1) * (horizontal ? 68 : 117);
+      }
+      const nx = -dy / len, ny = dx / len;
+      const k = Math.min(hw / Math.abs(dx), hh / Math.abs(dy), 0.46);
+      const tip = Math.max(-1, Math.min(1, offset / 72)) * (horizontal ? 17 : 34);
+      const ax = x + k * dx + (horizontal ? 0 : tip * nx);
+      const ay = y + k * dy + (horizontal ? tip * ny : 0);
+      const bx = x2 - k * dx + (horizontal ? 0 : tip * nx);
+      const by = y2 - k * dy + (horizontal ? tip * ny : 0);
+      const bow = (offset - tip) * 4 / 3;
+      points = [ax, ay, ax + (bx - ax) * .32 + nx * bow, ay + (by - ay) * .32 + ny * bow,
+        bx - (bx - ax) * .32 + nx * bow, by - (by - ay) * .32 + ny * bow, bx, by];
+    }
+    const [a, b, c, d, e, f, g, h] = points;
+    const label = [(a + g + 3 * (c + e)) / 8, (b + h + 3 * (d + f)) / 8];
+    const size = Math.max(22, String(route.order).length * 8 + 12);
+    return { points, label, size, bounds: [Math.min(a,c,e,g) - size / 2 - 2,
+      Math.min(b,d,f,h) - 12, Math.max(a,c,e,g) + size / 2 + 2, Math.max(b,d,f,h) + 12] };
+  }
+
+  // 优先在曲线中点标号。与卡片或另一编号冲突时，沿本条曲线向两端寻找空位。
+  function labelPlacer(nodes, sx, sy, width) {
+    const cells = new Map();
+    function overlaps(x, y, w, h, reserve) {
+      const x1 = x - w / 2, x2 = x + w / 2, y1 = y - h / 2, y2 = y + h / 2;
+      for (let i = Math.floor(x1/100); i <= Math.floor(x2/100); ++i) {
+        for (let j = Math.floor(y1/100); j <= Math.floor(y2/100); ++j) {
+          const key = i + ':' + j;
+          let cell = cells.get(key);
+          if (reserve) {
+            if (!cell) cells.set(key, cell = []);
+            cell.push([x1,y1,x2,y2]);
+          } else if (cell && cell.some(r => x1 < r[2] && x2 > r[0] && y1 < r[3] && y2 > r[1])) return true;
+        }
+      }
+      return false;
+    }
+    for (const n of nodes) overlaps(sx(n), sy(n), width + 10, CARD_HEIGHT + 10, true);
+    return shape => {
+      const p = shape.points;
+      for (let i = 0; i <= 18; i++) {
+        const t = .5 + (i % 2 ? -1 : 1) * Math.ceil(i / 2) * .045, u = 1 - t;
+        const pos = j => u*u*u*p[j] + 3*u*u*t*p[2+j] + 3*u*t*t*p[4+j] + t*t*t*p[6+j];
+        const x = pos(0), y = pos(1);
+        if (overlaps(x, y, shape.size + 5, 27, false)) continue;
+        shape.label = [x, y];
+        break;
+      }
+      overlaps(...shape.label, shape.size + 5, 27, true);
+    };
+  }
+
+  function createArrow(el, route) {
+    const group = el('g');
+    group.setAttribute('class', 'route-arrow');
+    Object.assign(group.dataset, { from: route.from, to: route.to, order: route.order });
+    const path = el('path'), label = el('g'), box = el('rect'), text = el('text');
+    path.setAttribute('marker-end', 'url(#route-tip)');
+    label.setAttribute('class', 'route-label');
+    label.dataset.order = route.order;
+    box.setAttribute('height', 22);
+    box.setAttribute('rx', 11);
+    text.textContent = route.order;
+    group.append(path);
+    label.append(box, text);
+    group.label = label;
+    return group;
+  }
+
+  function positionArrow(group, shape) {
+    const path = group.firstChild, [box, text] = group.label.children;
+    const [a,b,c,d,e,f,g,h] = shape.points;
+    const [x,y] = shape.label;
+    path.setAttribute('d', 'M' + a + ' ' + b + ' C' + [c,d,e,f,g,h].join(' '));
+    box.setAttribute('x', x - shape.size / 2);
+    box.setAttribute('y', y - 11);
+    box.setAttribute('width', shape.size);
+    text.setAttribute('x', x);
+    text.setAttribute('y', y + 4);
+  }
+
+  function drawArrow(ctx, edge, active) {
+    const { points, label, size } = edge.shape;
+    const [x,y] = label;
+    const [a,b,c,d,e,f,g,h] = points;
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(a,b);
+    ctx.bezierCurveTo(c,d,e,f,g,h);
+    ctx.lineWidth = active ? 3.25 : 2.25;
+    ctx.strokeStyle = ctx.fillStyle = active ? '#8cc8ff' : '#539ffc';
+    ctx.stroke();
+    ctx.save();
+    ctx.translate(g,h);
+    ctx.rotate(Math.atan2(h-f,g-e));
+    ctx.beginPath();
+    ctx.moveTo(0,0);
+    ctx.lineTo(-11,-5);
+    ctx.lineTo(-11,5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+    ctx.beginPath();
+    ctx.roundRect(x - size/2, y - 11, size, 22, 11);
+    ctx.fillStyle = active ? '#2d72d5' : '#193868';
+    ctx.fill();
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.fillStyle = '#e4f2ff';
+    ctx.textAlign = 'center';
+    ctx.font = '600 12px system-ui';
+    ctx.fillText(edge.route.order, x, y + 4);
+    ctx.restore();
+  }
+
+  // 串行写入，连续点选期间只再提交一次最新版本。每次切游戏前等待保存。
+  function storage(gameId, document, status, send = fetch) {
+    let writing = null, dirty = false, failed = false;
+    async function write() {
+      while (dirty) {
+        dirty = false;
+        const body = JSON.stringify({gameId, document});
+        try {
+          const reply = await send('/api/custom-graphs', {
+            method:'POST', headers:{'Content-Type':'application/json'}, body,
+            keepalive: new Blob([body]).size < 60000
+          });
+          failed = !(await reply.json()).ok;
+        } catch (_) { failed = true; }
+      }
+      writing = null;
+      status(failed ? 'failed' : 'saved');
+      return !failed;
+    }
+    function save() {
+      document.time = Math.max(Date.now(), document.time + 1);
+      dirty = true;
+      status('saving');
+      if (!writing) writing = Promise.resolve().then(write);
+      return writing;
+    }
+    return {save, flush: () => writing || (failed ? save() : Promise.resolve(true))};
+  }
+
+  function mount(host) {
+    const $ = id => document.getElementById(id);
+    const chooser = $('board-switch'), form = $('board-dialog'), picker = $('source-dialog');
+    const name = $('board-name'), target = $('board-target'), list = $('queue-items');
+    const sourceList = $('source-items'), pageSize = 50;
+    let data = {graphs:[]}, source, store, active = null, action = '', fromSelection;
+    let adding = false, playing = -1, paused = false, completed = '', advancing = false;
+    let page = 0, rows = [], selected = new Set(), present = new Set();
+    let open = true;
+
+    function element(tag, cls, text) {
+      const node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+    function icon(key) {
+      const node = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      node.setAttribute('class', 'ico');
+      node.setAttribute('aria-hidden', 'true');
+      const use = document.createElementNS(node.namespaceURI, 'use');
+      use.setAttribute('href', '#i-' + key);
+      node.append(use);
+      return node;
+    }
+    function button(key, title, command) {
+      const b = element('button', 'icon-btn ' + command);
+      b.type = 'button';
+      b.title = title;
+      b.setAttribute('aria-label', title);
+      b.append(icon(key));
+      b.dataset.action = command;
+      return b;
+    }
+    function lock(value) {
+      chooser.disabled = $('board-create').disabled = !!value;
+      selection();
+    }
+    function selection() {
+      const count = host.selection().size;
+      $('send-selection').disabled = chooser.disabled || !count;
+      $('send-selection').textContent = '加入自定义图' + (!active && count ? ' (' + count + ')' : '');
+      $('board-remove').disabled = !count || adding;
+      $('board-remove').textContent = '移除选中' + (active && count && !adding ? ' (' + count + ')' : '');
+    }
+    function options() {
+      chooser.replaceChildren(new Option('初始节点图', ''));
+      for (const graph of data.graphs) chooser.add(new Option(graph.name, graph.id));
+      chooser.value = active ? active.id : '';
+      chooser.title = active ? active.name : '初始节点图';
+    }
+    function saveStatus(status) {
+      const label = $('board-save');
+      label.textContent = {saving:'保存中…', saved:'已保存', failed:'保存失败，点击重试'}[status] || '';
+      label.classList.toggle('failed', status === 'failed');
+      if (status === 'failed') host.toast('自定义图保存失败，请检查游戏目录是否可写，点击「保存失败」重试。');
+    }
+    $('board-save').onclick = () => store.flush();
+
+    function reset(gameId, doc, index) {
+      if (form.open) form.close();
+      if (picker.open) picker.close();
+      source = index;
+      active = null;
+      data = doc || {time:0, graphs:[]};
+      store = storage(gameId, data, saveStatus);
+      saveStatus('');
+      open = true;
+      playing = -1;
+      paused = adding = advancing = false;
+      completed = '';
+      lock(!gameId);
+      options();
+      refresh();
+    }
+
+    function show(graph, ids) {
+      const switching = graph !== active;
+      if (switching) {
+        stop();
+        adding = false;
+        active = graph;
+        completed = '';
+        open = true;
+        $('board-options').open = false;
+      }
+      options();
+      refresh();
+      host.show(graph, ids);
+      selection();
+      if (switching) list.scrollTop = 0;
+    }
+    chooser.onchange = () => show(data.graphs.find(g => g.id === chooser.value) || null);
+
+    function prompt(kind) {
+      action = kind;
+      $('board-options').open = false;
+      const titles = {
+        create:['新建自定义节点图','创建'], rename:['重命名节点图','保存'],
+        send:['加入自定义图','添加并打开'], delete:['删除此图？','删除'],
+        remove:['移除选中节点？','移除']
+      };
+      const destructive = kind === 'delete' || kind === 'remove';
+      $('board-title').textContent = titles[kind][0];
+      $('board-confirm').textContent = titles[kind][1];
+      $('board-confirm').className = destructive ? 'danger' : 'primary';
+      $('board-target-label').hidden = kind !== 'send';
+      $('board-name-label').hidden = destructive;
+      const count = host.selection().size;
+      let number = data.graphs.length + 1;
+      while (data.graphs.some(g => g.name === '自定义图 ' + number)) ++number;
+      name.value = kind === 'rename' ? active.name : '自定义图 ' + number;
+      name.setCustomValidity('');
+      let note = '';
+      if (kind === 'create') note = '新图从空白开始，可随时添加初始图中的节点。';
+      if (kind === 'send') {
+        fromSelection = host.selectedIds();
+        note = '添加 ' + count + ' 个节点，已在目标图中的节点将跳过。';
+        target.replaceChildren();
+        for (const g of data.graphs) target.add(new Option(g.name, g.id));
+        target.add(new Option('＋ 新建自定义图', ''));
+        target.onchange();
+      }
+      if (kind === 'delete') note = '将删除「' + active.name + '」及其播放列表。初始节点图不受影响。';
+      if (kind === 'remove') {
+        const total = active.playlist.filter(id => host.selection().has(id)).length;
+        note = '将从这张图移除 ' + count + ' 个节点和对应的 ' + total + ' 个播放项。初始节点图不受影响。';
+      }
+      $('board-note').textContent = note;
+      $('board-note').hidden = !note;
+      form.showModal();
+      if (!$('board-name-label').hidden) name.select();
+      if (destructive) $('board-cancel').focus();
+    }
+    name.oninput = () => name.setCustomValidity('');
+    target.onchange = () => {
+      $('board-name-label').hidden = !!target.value;
+      name.setCustomValidity('');
+    };
+    $('board-cancel').onclick = () => form.close();
+    $('board-form').onsubmit = e => {
+      e.preventDefault();
+      const title = name.value.trim();
+      if (!$('board-name-label').hidden && (!title || title === '初始节点图' ||
+          data.graphs.some(g => g.name === title && (action !== 'rename' || g !== active)))) {
+        name.setCustomValidity(title ? '已有同名节点图，请换个名称' : '请输入名称');
+        name.reportValidity();
+        return;
+      }
+      form.close();
+      if (action === 'delete') {
+        data.graphs.splice(data.graphs.indexOf(active), 1);
+        show(null);
+      } else if (action === 'remove') {
+        dropSelection();
+        return;
+      } else if (action === 'rename') {
+        active.name = title;
+        options();
+      } else {
+        let graph = action === 'send' && data.graphs.find(g => g.id === target.value);
+        if (!graph) {
+          graph = emptyGraph(crypto.randomUUID(), title);
+          data.graphs.push(graph);
+        }
+        const added = action === 'send' ? addNodes(graph, fromSelection) : [];
+        show(graph, added);
+      }
+      store.save();
+    };
+    $('board-create').onclick = () => prompt('create');
+    $('board-rename').onclick = () => prompt('rename');
+    $('board-delete').onclick = () => prompt('delete');
+    $('send-selection').onclick = () => prompt('send');
+    document.addEventListener('click', e => {
+      if (!$('board-options').contains(e.target)) $('board-options').open = false;
+    });
+
+    function dropSelection() {
+      const ids = host.selection();
+      if (ids.has(host.current()) || (playing >= 0 && active.playlist.some(id => ids.has(id)))) {
+        stop();
+        host.close();
+      }
+      removeNodes(active, ids);
+      completed = '';
+      show(active, []);
+      store.save();
+    }
+    $('board-remove').onclick = () => {
+      const ids = host.selection();
+      if (active.playlist.some(id => ids.has(id))) prompt('remove');
+      else dropSelection();
+    };
+    $('board-grid').onclick = () => {
+      host.arrange();
+      store.save();
+    };
+
+    // 原图的合并卡分解成实际节点来选，搜索与翻页不清空选择。
+    function pickerStatus() {
+      const boxes = sourceList.querySelectorAll('input:enabled');
+      const checked = sourceList.querySelectorAll('input:enabled:checked').length;
+      $('source-all').disabled = !boxes.length;
+      $('source-all').checked = checked > 0 && checked === boxes.length;
+      $('source-all').indeterminate = checked > 0 && checked < boxes.length;
+      $('source-selected').textContent = '已选 ' + selected.size + ' 个';
+      $('source-confirm').disabled = $('source-clear').disabled = !selected.size;
+    }
+    function pickerPage() {
+      const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+      $('source-page').textContent = (page + 1) + ' / ' + pages;
+      $('source-total').textContent = rows.length + ' 个结果';
+      $('source-prev').disabled = page === 0;
+      $('source-next').disabled = page + 1 >= pages;
+      const fragment = document.createDocumentFragment();
+      for (const {node} of rows.slice(page * pageSize, (page + 1) * pageSize)) {
+        const row = element('label', 'source-row');
+        const input = element('input');
+        input.type = 'checkbox';
+        input.value = node.id;
+        input.disabled = present.has(node.id);
+        input.checked = selected.has(node.id);
+        const copy = element('span', 'source-copy');
+        copy.append(element('strong', '', node.title || node.id), element('small', '', node.firstText || '无对白'));
+        const id = element('span', 'source-id', node.id);
+        if (input.disabled) id.append(element('small', '', '已在图中'));
+        row.append(input, copy, id);
+        row.title = [node.title, node.id, node.firstText].filter(Boolean).join('\n');
+        fragment.append(row);
+      }
+      if (!rows.length) fragment.append(element('p', '', '没有匹配的节点'));
+      sourceList.replaceChildren(fragment);
+      sourceList.scrollTop = 0;
+      pickerStatus();
+    }
+    sourceList.onchange = e => {
+      const box = e.target;
+      if (box.checked) selected.add(box.value);
+      else selected.delete(box.value);
+      pickerStatus();
+    };
+    $('source-all').onchange = e => {
+      sourceList.querySelectorAll('input:enabled').forEach(box => {
+        box.checked = e.target.checked;
+        if (box.checked) selected.add(box.value);
+        else selected.delete(box.value);
+      });
+      pickerStatus();
+    };
+    $('source-q').oninput = e => {
+      rows = matches(source, e.target.value);
+      page = 0;
+      pickerPage();
+    };
+    $('source-prev').onclick = () => { --page; pickerPage(); };
+    $('source-next').onclick = () => { ++page; pickerPage(); };
+    $('source-clear').onclick = () => { selected.clear(); pickerPage(); };
+    $('source-cancel').onclick = () => picker.close();
+    $('source-confirm').onclick = () => {
+      const ids = addNodes(active, selected);
+      picker.close();
+      show(active, ids);
+      store.save();
+    };
+    $('board-add').onclick = $('board-first').onclick = () => {
+      present = new Set(active.nodes);
+      selected.clear();
+      $('source-q').value = '';
+      page = 0;
+      rows = source.rows;
+      pickerPage();
+      picker.showModal();
+      $('source-q').focus();
+    };
+    picker.onclose = () => {
+      if (picker.open) return;
+      rows = [];
+      sourceList.replaceChildren();
+      selected.clear();
+      present.clear();
+    };
+
+    function queueRow(id, index) {
+      const n = host.lookup(id);
+      const row = element('li', 'queue-row');
+      row.dataset.index = index;
+      row.dataset.id = id;
+      row.draggable = true;
+      const handle = icon('grip');
+      const play = element('button', 'item-title');
+      play.dataset.action = 'play';
+      play.title = '从第 ' + (index + 1) + ' 项播放 · ' + n.title + ' · ' + n.id;
+      const info = element('span');
+      info.append(element('strong', '', n.title || n.id), element('small', '', n.id));
+      play.append(element('span', 'num', index + 1), info);
+      const move = element('div', 'move-buttons');
+      const up = button('up', '上移', 'up'), down = button('down', '下移', 'down');
+      up.disabled = !index;
+      down.disabled = index + 1 === active.playlist.length;
+      move.append(up, down);
+      row.append(handle, play, move, button('close', '移除这一项', 'remove'));
+      return row;
+    }
+    function updateQueue(scroll) {
+      const count = active ? active.playlist.length : 0, running = playing >= 0;
+      document.body.classList.toggle('playing', running);
+      $('queue-count').textContent = count;
+      $('queue-add').disabled = !active || !active.nodes.length;
+      $('queue-play').disabled = !count;
+      $('queue-play').querySelector('use').setAttribute('href', running && !paused ? '#i-pause' : '#i-play');
+      $('queue-play').querySelector('span').textContent = running ? (paused ? '继续播放' : '暂停') : '播放全部';
+      $('queue-stop').disabled = !running;
+      $('queue-next').disabled = !running || playing + 1 === count;
+      $('queue-skip').hidden = !running;
+      $('queue-skip').disabled = $('queue-next').disabled;
+      $('play').hidden = running;
+      $('queue-status').textContent = running
+        ? (paused ? '已暂停' : '正在播放') + ' · ' + (playing + 1) + ' / ' + count
+        : completed || (count ? '共 ' + count + ' 项 · 按列表顺序播放' : '等待添加播放项');
+      $('queue-hint').textContent = adding ? '依次点击图中节点，可重复添加。按 Esc 完成。'
+        : count ? '拖动排序，点击标题从该项播放。' : (active && active.nodes.length ? '点击「点选添加」，按顺序点选节点。' : '先向图中添加节点，再编排播放顺序。');
+      const old = list.querySelector('.current');
+      if (old) {
+        old.classList.remove('current');
+        old.removeAttribute('aria-current');
+      }
+      const current = list.children[playing];
+      if (current) {
+        current.classList.add('current');
+        current.setAttribute('aria-current', 'step');
+        if (scroll) current.scrollIntoView({block:'nearest'});
+      }
+      host.highlight(playing);
+    }
+    function renderList() {
+      const fragment = document.createDocumentFragment();
+      if (active) active.playlist.forEach((id, index) => fragment.append(queueRow(id, index)));
+      list.replaceChildren(fragment);
+      updateQueue();
+    }
+    function setOpen(value) {
+      open = value;
+      $('queue').hidden = !open;
+      $('queue-toggle').setAttribute('aria-expanded', String(open));
+    }
+    function mode(value) {
+      adding = value;
+      document.body.classList.toggle('is-adding', value);
+      $('queue-add').setAttribute('aria-pressed', String(value));
+      $('queue-add').querySelector('use').setAttribute('href', value ? '#i-close' : '#i-plus');
+      $('queue-add').querySelector('span').textContent = value ? '完成点选' : '点选添加';
+      $('queue-done').hidden = !value;
+      $('board-guide').querySelector('span').textContent = value
+        ? '点选节点加入列表 · 可重复添加' : '拖动节点调整位置 · Ctrl 点选或框选多个节点';
+      if (value) {
+        stop();
+        host.close();
+        setOpen(innerWidth > 660);
+      }
+      selection();
+      updateQueue();
+    }
+    function refresh() {
+      document.body.classList.toggle('custom', !!active);
+      const empty = !active || !active.nodes.length;
+      $('board-empty').hidden = !active || !empty;
+      $('board-guide').hidden = $('board-grid').disabled = empty;
+      setOpen(open);
+      renderList();
+      mode(adding && !empty);
+    }
+    $('queue-toggle').onclick = () => setOpen(!open);
+    $('queue-hide').onclick = () => setOpen(false);
+    $('queue-add').onclick = () => mode(!adding);
+    $('queue-done').onclick = () => mode(false);
+    document.addEventListener('keydown', e => {
+      if (form.open || picker.open || !active || e.defaultPrevented || e.target.matches('input,select,textarea')) return;
+      if (e.key === 'Escape') {
+        if ($('board-options').open) $('board-options').open = false;
+        else if (adding) mode(false);
+      }
+      if (e.key === 'Delete' && !$('board-remove').disabled) $('board-remove').click();
+    });
+
+    function append(id) {
+      if (!active || !adding || !host.lookup(id)) return false;
+      const index = active.playlist.push(id) - 1;
+      completed = '';
+      if (index) list.lastChild.querySelector('.down').disabled = false;
+      list.append(queueRow(id, index));
+      list.scrollTop = list.scrollHeight;
+      host.edges();
+      updateQueue();
+      store.save();
+      return true;
+    }
+    function edit(from, to) {
+      if (to == null) {
+        if (playing === from) {
+          stop();
+          host.close();
+        } else if (playing > from) --playing;
+        active.playlist.splice(from, 1);
+      } else {
+        if (!moveItem(active.playlist, from, to)) return;
+        if (playing === from) playing = to;
+        else if (from < playing && to >= playing) --playing;
+        else if (from > playing && to <= playing) ++playing;
+      }
+      completed = '';
+      host.edges();
+      renderList();
+      store.save();
+    }
+    list.onclick = e => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const i = +btn.closest('li').dataset.index;
+      switch (btn.dataset.action) {
+        case 'play': return start(i);
+        case 'remove': return edit(i, null);
+        case 'up': return edit(i, i - 1);
+        case 'down': return edit(i, i + 1);
+      }
+    };
+    let dragged, drop;
+    function clearDrop() {
+      if (drop) drop.classList.remove('before','after');
+      drop = null;
+    }
+    list.ondragstart = e => {
+      dragged = e.target.closest('li');
+      if (!dragged) return;
+      e.dataTransfer.setData('text/plain', dragged.dataset.id);
+      e.dataTransfer.effectAllowed = 'move';
+      dragged.classList.add('dragging');
+      list.classList.add('sorting');
+    };
+    function markDrop(e) {
+      if (!dragged) return;
+      e.preventDefault();
+      clearDrop();
+      drop = e.target.closest('li');
+      if (!drop) {
+        // 行间留白也能放下，选择指针下方最近的那一项。
+        let lo = 0, hi = list.children.length - 1;
+        while (lo < hi) {
+          const mid = Math.floor((lo + hi) / 2);
+          if (list.children[mid].getBoundingClientRect().bottom < e.clientY) lo = mid + 1;
+          else hi = mid;
+        }
+        drop = list.children[lo];
+      }
+      const rect = drop.getBoundingClientRect();
+      drop.classList.add(e.clientY < rect.top + rect.height / 2 ? 'before' : 'after');
+    }
+    list.ondragenter = list.ondragover = markDrop;
+    list.ondragend = () => {
+      list.classList.remove('sorting');
+      if (dragged) dragged.classList.remove('dragging');
+      dragged = null;
+      clearDrop();
+    };
+    list.ondrop = e => {
+      if (!dragged) return;
+      markDrop(e);
+      const from = +dragged.dataset.index;
+      let to = +drop.dataset.index + Number(drop.classList.contains('after'));
+      list.ondragend();
+      edit(from, to > from ? to - 1 : to);
+    };
+
+    function start(index) {
+      if (!active || !active.playlist[index]) return;
+      if (adding) mode(false);
+      playing = index;
+      completed = '';
+      paused = advancing = false;
+      updateQueue(true);
+      host.play(active.playlist[index]);
+    }
+    function stop(message = '') {
+      if (playing < 0) return;
+      playing = -1;
+      completed = message;
+      paused = advancing = false;
+      host.end();
+      updateQueue();
+    }
+    function advance() {
+      if (playing < 0) return false;
+      if (paused) advancing = true;
+      else if (playing + 1 < active.playlist.length) start(playing + 1);
+      else {
+        stop('已播完 · 共 ' + active.playlist.length + ' 项');
+        return false;
+      }
+      return true;
+    }
+    function pause(value) {
+      if (playing < 0) return;
+      paused = value;
+      if (!paused && advancing) return advance();
+      updateQueue();
+    }
+    $('queue-next').onclick = $('queue-skip').onclick = () => start(playing + 1);
+    $('queue-play').onclick = () => playing < 0 ? start(0) : host.pause(!paused);
+    $('queue-stop').onclick = () => { stop('已停止'); host.close(); };
+
+    return {
+      reset, lock, selection, append, advance, stop, pause,
+      get adding() { return adding; },
+      get index() { return playing; },
+      get nextId() { return playing >= 0 ? active.playlist[playing + 1] : null; },
+      save: () => store.save(), flush: () => store ? store.flush() : Promise.resolve(true)
+    };
+  }
+
+  const api = { CARD_HEIGHT, emptyGraph, addNodes, removeNodes, moveItem, layout, matches, routes, geometry, labelPlacer,
+    createArrow, positionArrow, drawArrow, storage, mount };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  else window.StageCustom = api;
+})();
