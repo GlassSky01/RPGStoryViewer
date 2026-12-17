@@ -19,37 +19,17 @@ import tempfile
 import threading
 import traceback
 import webbrowser
+from functools import cached_property, lru_cache
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .bundle import (
+    BUNDLE_FORMAT, BUNDLE_VERSION, graph_chunks, indexed_graph as _indexed_graph, read_bundle as _read_bundle,
+)
+
 APP_NAME = "RPG剧情图"
 APP_VERSION = "1.0.0"
-BUNDLE_FORMAT = "rpgcg-stage-bundle"
-# bundle 5 = 每句多带 cmd/dp（跳转靠指令下标而不是句子序号）
-# bundle 6 = cmd 改成「原表里的绝对下标」（分支里的句子以前记的是分支内序号）
-# 节点定义变了（整页合并、状态拆成 in/out）就加 1，老快照会被丢掉重跑
-# bundle 7 = 节点多了 trigger/evx/evy/evdir + 落点 anchor（同图继承父状态）
-# bundle 8 = 内容重复节点合并（hidden/rep/group）+ 虚拟起点 __start__，
-#            去掉「接着」虚线（无前置节点统一挂起点）
-# bundle 9 = 前置页随父边保存，跨地图的手动触发事件保留自身落点
-# bundle 10 = 识别共享开关的自动事件之间的传送顺序
-# bundle 11 = 独立公共事件记录数据库 ID 和预览所需的上下文
-# bundle 12 = 有图像的踩点事件按页优先级选落点
-# bundle 13 = 玩家选项拆分为独立指令段
-# bundle 14 = 对白条件块的独立编号及显示层级
-# bundle 15 = 展平仅包裹条件块的否则分支
-# bundle 16 = 同一变量的互斥区间分组
-# bundle 17 = 保留原生选项窗口参数及子节点映射
-# bundle 18 = 标记同一条件结构的各条支路
-# bundle 19 = 条件预览的判断路径与必选标记
-# bundle 20 = 选项树按对应分支合并显示
-# bundle 21 = 分支树比较忽略开场主角定向
-# bundle 22 = 区分图片脚本和需要地图环境的独立公共事件
-# bundle 23 = 静态公共事件保留选项树
-# bundle 24 = 独立公共事件和条件内选项拆分为分支节点
-# 25 = 相同对白和图层只存一份，24 的节点结构兼容
-BUNDLE_VERSION = 25
 # state 6 = in 改成「父节点出口的原样继承」（不再每次重新进图）+ 落点按节点算，
 #           旧 in 里玩家全站在地图入口，不能再信
 # state 7 = 布局改成「以主父为轴的树」+ 穿透边的 pre 指令，父链和入口状态都变了
@@ -353,27 +333,28 @@ def states_path(www: Path) -> Path:
     return stage_dir(www) / "states.jsonl"
 
 
-def node_sig(node: dict) -> str:
+def node_sig(node: dict, shared_segments: dict | None = None) -> str:
     """一个节点的「定义指纹」：源地图/事件/页、起始指令、需要的开关一变就变。
 
     快照是按节点 id 存的，节点定义改了之后旧快照就对应不上了；用它来决定
     哪些快照还能用、哪些要重跑，改一个节点不用把整局 227 个全重来。
     """
     src = node.get("source") or {}
-    key = json.dumps(
-        [
-            src.get("map"),
-            src.get("event"),
-            src.get("page"),
-            src.get("needs"),
-            src.get("turns_on"),
-            node.get("lineCount"),
-            src.get("segment"),
-        ],
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-    return hashlib.md5(key.encode("utf-8")).hexdigest()[:12]
+    fields = [src.get("map"), src.get("event"), src.get("page"), src.get("needs"),
+              src.get("turns_on"), node.get("lineCount")]
+    segment = src.get("segment")
+    key = id(segment)
+    if shared_segments is None or key not in shared_segments:
+        data = json.dumps([*fields, segment], ensure_ascii=False, sort_keys=True)
+        return hashlib.md5(data.encode("utf-8")).hexdigest()[:12]
+    # 与上面完整数组的字节完全相同（包括逗号后的空格），无需重新生成旧快照。
+    if shared_segments[key] is None:
+        shared_segments[key] = json.dumps(segment, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    prefix = json.dumps(fields, ensure_ascii=False, sort_keys=True)[:-1] + ", "
+    digest = hashlib.md5(prefix.encode("utf-8"))
+    digest.update(shared_segments[key])
+    digest.update(b"]")
+    return digest.hexdigest()[:12]
 
 
 def _map_event_ids(www: Path) -> dict[int, frozenset]:
@@ -388,37 +369,44 @@ def _map_event_ids(www: Path) -> dict[int, frozenset]:
     return rosters
 
 
-def states_load(www: Path, graph: dict) -> dict:
+def _state_rows(path: Path):
+    """逐行读取。中断写入留下的半行不影响其他快照。"""
+    with path.open("rb") as stream:
+        offset = 0
+        for raw in stream:
+            start = offset
+            offset += len(raw)
+            try:
+                doc = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+            if (isinstance(doc, dict) and isinstance(doc.get("id"), str) and doc["id"]
+                    and isinstance(doc.get("state"), dict) and doc["state"].get("in")):
+                yield start, doc
+
+
+def _compatible_record(doc: dict, index: GraphIndex) -> bool:
+    return (doc.get("v") in (None, 11, 12, 13, 15, STATE_VERSION)
+            and (not doc.get("sig") or doc["sig"] == index.signature(doc["id"])))
+
+
+def states_load(www: Path, graph: dict, index: GraphIndex | None = None) -> dict:
     """读节点状态。所有节点都有入口快照，供后续节点继承的节点还需要出口快照。"""
     records: dict = {}
     p = states_path(www)
     if not p.is_file():
         return records
-    sigs = {n["id"]: node_sig(n) for n in graph.get("nodes", [])}
+    if index is None:
+        index = GraphIndex(graph)
     try:
-        for line in p.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                doc = json.loads(line)
-                sid = doc.get("id")
-                st = doc.get("state")
-                if not sid or not isinstance(st, dict) or not st.get("in"):
-                    continue
-                version = doc.get("v")
-                if version not in (None, 11, 12, 13, 15, STATE_VERSION):
-                    continue
-                if doc.get("sig") and doc.get("sig") != sigs.get(sid):
-                    continue
-                records[sid] = (version, st)
-            except Exception:
-                continue
+        for _, doc in _state_rows(p):
+            if _compatible_record(doc, index):
+                records[doc["id"]] = (doc.get("v"), doc["state"])
     except OSError:
         pass
-    parents = node_parents(graph)
+    parents = index.parents
     # 图更新后，原先只需入口的节点可能成为新节点的父级。
-    for sid in _exit_nodes(graph, parents):
+    for sid in index.exits:
         if sid in records and (records[sid][0] != STATE_VERSION or not records[sid][1].get("out")):
             records.pop(sid, None)
 
@@ -428,7 +416,7 @@ def states_load(www: Path, graph: dict) -> dict:
 
     has_pre_v13 = any(version in (None, 11, 12) for version, _ in records.values())
     is_mv = has_pre_v13 and (www / "js" / "rpg_core.js").is_file()
-    rebuild_v11 = mv_transfer_rebuild(graph) if is_mv else set()
+    rebuild_v11 = mv_transfer_rebuild(graph, index) if is_mv else set()
     rosters = _map_event_ids(www) if is_mv else {}
     known_rosters = set(rosters.values())
     rebuild_v13 = {
@@ -439,7 +427,7 @@ def states_load(www: Path, graph: dict) -> dict:
         n["id"] for n in graph.get("nodes", [])
         if n["source"].get("land") == "touch" and n["source"].get("hasSprite")
     }
-    for sid in [BASE_ID, *node_order(graph, parents)]:
+    for sid in [BASE_ID, *index.order]:
         if sid in out or sid not in records or sid in rebuild_touch:
             continue
         version, state = records[sid]
@@ -480,43 +468,40 @@ def states_append(www: Path, node_id: str, state: dict, sig: str | None = None) 
         ensure_ascii=False,
         separators=(",", ":"),
     )
-    with open(p, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    with p.open("a+b") as f:
+        # 上一次被中断时末行可能没有换行，不要让它连带损坏新记录。
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
+        f.write((line + "\n").encode("utf-8"))
     return len(line)
 
 
-def states_compact(www: Path) -> None:
-    """同一个节点写了多次时只留最后一条。"""
+def states_compact(www: Path, index: GraphIndex | None = None) -> None:
+    """同一个节点写了多次时只留最后一条，调用方与追加写互斥。"""
     p = states_path(www)
     if not p.is_file():
         return
-    last: dict = {}
-    try:
-        for line in p.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                doc = json.loads(line)
-            except Exception:
-                continue
-            if doc.get("id"):
-                last[doc["id"]] = doc
-    except OSError:
+    last = {}
+    count = 0
+    for offset, doc in _state_rows(p):
+        # 优先保留加载器实际会采用的记录。只存偏移，避免再复制一整份快照。
+        sid = doc["id"]
+        usable = index is None or _compatible_record(doc, index)
+        last[sid] = max(last.get(sid, (False, -1)), (usable, offset))
+        count += 1
+    if count == len(last):
         return
-    if not last:
-        return
-    tmp = p.with_suffix(".tmp")
+    tmp = tempfile.NamedTemporaryFile(dir=p.parent, delete=False)
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            for doc in last.values():
-                f.write(json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n")
-        tmp.replace(p)
-    except OSError:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+        with tmp, p.open("rb") as stream:
+            for offset in sorted(pos for _, pos in last.values()):
+                stream.seek(offset)
+                tmp.write(stream.readline().rstrip(b"\r\n") + b"\n")
+        Path(tmp.name).replace(p)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def _playable(n: dict) -> bool:
@@ -602,9 +587,54 @@ def _exit_nodes(graph: dict, parents: dict) -> set[str]:
     }
 
 
-def mv_transfer_rebuild(graph: dict) -> set[str]:
+class GraphIndex:
+    """一次打开期间图不变，预览、生成和快照校验共用同一套父链。"""
+
+    def __init__(self, graph: dict):
+        self.graph = graph
+        self.nodes = {n["id"]: n for n in graph.get("nodes", [])}
+        self.playable = sum(_playable(n) for n in self.nodes.values())
+        self.parents = node_parents(graph)
+        self.order = node_order(graph, self.parents)
+        self.exits = _exit_nodes(graph, self.parents)
+        self.pre = {}
+        for edge in graph.get("edges", []):
+            target = edge["to"]
+            if not edge.get("weak") and self.parents.get(target) == edge["from"]:
+                # 同一对节点可能有多条边，沿用第一条非弱边的前置页。
+                self.pre.setdefault(target, edge.get("pre", []))
+        self._signatures = {}
+        # 只缓存被多个节点共享的指令段，独有指令不保留第二份副本。
+        self._shared_segments = {}
+        seen = set()
+        for node in self.nodes.values():
+            segment = (node.get("source") or {}).get("segment")
+            if segment is not None:
+                key = id(segment)
+                if key in seen:
+                    self._shared_segments[key] = None
+                seen.add(key)
+
+    def signature(self, node_id: str) -> str:
+        # 大图通常只生成了一小部分，不提前序列化所有节点的回放指令。
+        if node_id not in self.nodes:
+            return ""
+        if node_id not in self._signatures:
+            self._signatures[node_id] = node_sig(self.nodes[node_id], self._shared_segments)
+        return self._signatures[node_id]
+
+    @cached_property
+    def layout(self) -> dict:
+        from .graph import display_layout
+
+        return display_layout(self.graph)
+
+
+def mv_transfer_rebuild(graph: dict, index: GraphIndex | None = None) -> set[str]:
     """重跑旧版 MV 快照中包含跨图前置流程的节点，以及继承它们的节点。"""
-    parent = node_parents(graph)
+    if index is None:
+        index = GraphIndex(graph)
+    parent = index.parents
     node_maps = {n["id"]: (n.get("source") or {}).get("map") for n in graph.get("nodes", [])}
     rebuild = set()
     for edge in graph.get("edges", []):
@@ -615,7 +645,7 @@ def mv_transfer_rebuild(graph: dict) -> set[str]:
         maps.update(unit[0] for unit in edge["pre"])
         if len(maps) > 1:
             rebuild.add(target)
-    for node in node_order(graph, parent):
+    for node in index.order:
         if parent.get(node) in rebuild:
             rebuild.add(node)
     return rebuild
@@ -627,7 +657,15 @@ class State:
     lock = threading.RLock()
     game: dict | None = None      # {root, www, id, title, nodes, edges, staged, source}
     graph: dict = {}
+    _index = GraphIndex(graph)
     states: dict = {}             # nodeId -> 快照
+
+    @classmethod
+    def index(cls) -> GraphIndex:
+        # 与 graph 一起在锁内读取，整图替换时绝不复用上一局的索引。
+        if cls._index.graph is not cls.graph:
+            cls._index = GraphIndex(cls.graph)
+        return cls._index
 
     @classmethod
     def snapshot(cls) -> dict:
@@ -641,7 +679,7 @@ class State:
             "title": g.get("title", ""),
             "root": str(g["root"]),
             "www": str(g["www"]),
-            "nodes": sum(1 for n in (cls.graph.get("nodes") or []) if _playable(n)),
+            "nodes": cls.index().playable,
             "edges": len(cls.graph.get("edges") or []),
             "staged": g.get("staged", False),
             "stageDir": str(stage_dir(g["www"])),
@@ -683,38 +721,103 @@ def save_view(view, layout: str = "default") -> bool:
         return False
 
 
-def read_positions(game: dict | None) -> dict:
-    if not game:
-        return {}
+def _position_file(path: Path) -> dict:
     try:
-        data = json.loads((stage_dir(game["www"]) / "positions.json").read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
+@lru_cache(maxsize=1)
+def _frozen_positions(path: Path, modified: int, size: int) -> dict:
+    """只读底图。拖动时只改增量文件，底图有变化再解析。"""
+    return _position_file(path)
+
+
+def _position_bases(path: Path) -> dict:
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+    return _frozen_positions(path, stat.st_mtime_ns, stat.st_size)
+
+
+def _position_overlay(base: dict | None, delta: dict | None) -> dict:
+    if not isinstance(base, dict) or not isinstance(base.get("base"), dict) or not isinstance(delta, dict):
+        return {}
+    if (type(base.get("time")) is not int or delta.get("baseTime") != base["time"] or type(delta.get("time")) is not int
+            or delta["time"] <= base["time"] or not isinstance(delta.get("moved"), dict)):
+        return {}
+    return delta
+
+
+def read_positions(game: dict | None) -> dict:
+    if not game:
+        return {}
+    with State.lock:
+        folder = stage_dir(game["www"])
+        data = _position_bases(folder / "positions.json").copy()
+        for mode, changes in _position_file(folder / "positions-delta.json").items():
+            base = data.get(mode)
+            delta = _position_overlay(base, changes)
+            if delta:
+                data[mode] = {**base, "time": delta["time"], "moved": {**base.get("moved", {}), **delta["moved"]}}
+        return data
+
+
+def _write_positions(path: Path, data: dict) -> bool:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        temp.replace(path)
+        return True
+    except OSError:
+        return False
+
+
 def save_positions(body: dict) -> bool:
     with State.lock:
         game = State.game
-        mode, snapshot = body.get("mode"), body.get("snapshot")
+        mode, snapshot, delta = body.get("mode"), body.get("snapshot"), body.get("delta")
         if not game or body.get("gameId") != game["id"] or mode not in ("default", "simplified", "page-first"):
             return False
-        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("time"), int):
-            return False
-        data = read_positions(game)
-        old = data.get(mode)
-        if isinstance(old, dict) and isinstance(old.get("time"), int) and old["time"] > snapshot["time"]:
-            return True
-        data[mode] = snapshot
         path = stage_dir(game["www"]) / "positions.json"
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temp = path.with_suffix(".tmp")
-            temp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-            temp.replace(path)
-            return True
-        except OSError:
+        delta_path = path.with_name("positions-delta.json")
+        bases = _position_bases(path)
+        changes = _position_file(delta_path)
+        base = bases.get(mode, {})
+        overlay = _position_overlay(base, changes.get(mode))
+        current = (overlay or base).get("time") if isinstance(base, dict) else None
+        if delta is not None:
+            if (snapshot is not None or not isinstance(delta, dict) or type(current) is not int
+                    or not isinstance(base.get("base"), dict) or type(delta.get("previous")) is not int
+                    or delta["previous"] != current or type(delta.get("time")) is not int
+                    or delta["time"] <= current or not isinstance(delta.get("moved"), dict)):
+                return False
+            moved = delta["moved"]
+            if not moved or any(
+                key not in base["base"] or not isinstance(xy, list) or len(xy) != 2
+                or not all(type(v) in (float, int) and abs(v) <= sys.float_info.max for v in xy)
+                for key, xy in moved.items()
+            ):
+                return False
+            changes[mode] = {"baseTime": base["time"], "time": delta["time"],
+                             "moved": {**overlay.get("moved", {}), **moved}}
+            return _write_positions(delta_path, changes)
+        if not isinstance(snapshot, dict) or type(snapshot.get("time")) is not int:
             return False
+        if isinstance(current, int) and current >= snapshot["time"]:
+            return True
+        if not _write_positions(path, {**bases, mode: snapshot}):
+            return False
+        _frozen_positions.cache_clear()
+        # 先落底图再清理。即使清理中断，旧增量也无法匹配重置后的时间戳。
+        if mode in changes:
+            del changes[mode]
+            _write_positions(delta_path, changes)
+        return True
 
 
 def read_conditions(game: dict | None) -> dict:
@@ -733,7 +836,7 @@ def save_condition(body: dict) -> bool:
         game = State.game
         if not game or body.get("gameId") != game["id"]:
             return False
-        node = next((n for n in State.graph["nodes"] if n["id"] == body.get("node")), None)
+        node = State.index().nodes.get(body.get("node"))
         key, enabled, index = body.get("key"), body.get("enabled"), body.get("index")
         if not node or not isinstance(enabled, bool) or not isinstance(index, int):
             return False
@@ -819,8 +922,7 @@ def build_graph(root: Path):
 
 def pending_info() -> dict:
     with State.lock:
-        graph, states = State.graph, State.states
-    order = node_order(graph)
+        order, states = State.index().order, State.states
     pending = [nid for nid in order if nid not in states]
     return {
         "ok": True,
@@ -851,58 +953,6 @@ def clean_picture_aliases(root: Path) -> dict[str, str]:
                 if part and (start or end < len(key)):
                     aliases.setdefault(key[:start] + part + key[end:], value)
     return aliases
-
-
-def _read_bundle(path: Path, gid: str) -> dict | None:
-    # 写入时版本在文件头。过期的大图不必先加载并反序列化再丢弃。
-    with path.open("rb") as stream:
-        header = stream.read(256)
-        version = re.match(rb'\s*\{\s*"format"\s*:\s*"rpgcg-stage-bundle"\s*,\s*"version"\s*:\s*(\d+)\s*,', header)
-        if version and int(version[1]) not in (24, BUNDLE_VERSION):
-            return None
-        stream.seek(0)
-        doc = json.load(stream)
-    if (doc.get("format") == BUNDLE_FORMAT and doc.get("version") in (24, BUNDLE_VERSION)
-            and doc.get("gameId") == gid and isinstance(doc.get("graph"), dict)):
-        graph = doc["graph"]
-        if doc["version"] == BUNDLE_VERSION:
-            pool = graph.pop("linePool")
-            for node in graph["nodes"]:
-                node["lines"] = [pool[i] for i in node["lines"]]
-        return doc
-    return None
-
-
-def _indexed_graph(graph: dict, *, cards=False) -> dict:
-    """缓存和首屏共用对白索引。回放接口继续使用完整节点。"""
-    nodes, pool, buckets, by_identity = [], [], {}, {}
-    for node in graph.get("nodes", []):
-        src = node.get("source", {})
-        if cards:
-            src = {k: v for k, v in src.items() if k not in ("segment", "staticSteps", "commonPictures")}
-        indices = []
-        for line in node.get("lines", []):
-            # 缓存恢复后各分支共享同一对白对象，省去重复构造键和比较图片。
-            index = by_identity.get(id(line))
-            if index is not None:
-                indices.append(index)
-                continue
-            # 先按常用字段分桶，再比较完整内容，保留同文不同画面和分支。
-            key = (line.get("cmd"), tuple(line.get("t", ())), tuple(line.get("calls", ())))
-            bucket = buckets.setdefault(key, [])
-            for i in bucket:
-                if pool[i] == line:
-                    break
-            else:
-                i = len(pool)
-                pool.append(line)
-                bucket.append(i)
-            by_identity[id(line)] = i
-            indices.append(i)
-        nodes.append({**node, "source": src, "lines": indices})
-    if cards:
-        pool = [{k: line[k] for k in ("t", "c", "blocks") if line.get(k)} for line in pool]
-    return {**graph, "nodes": nodes, "linePool": pool}
 
 
 def open_game(raw: str) -> dict:
@@ -937,6 +987,7 @@ def open_game(raw: str) -> dict:
     if graph_payload is None:
         try:
             g, graph_payload, env = build_graph(root)
+            del g  # 仅保留回放数据，释放原始地图和解释器的对白对象。
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             return {"ok": False, "error": f"解析失败：{exc}"}
@@ -947,18 +998,19 @@ def open_game(raw: str) -> dict:
         except Exception:
             env = {}
 
+    index = GraphIndex(graph_payload)
+    game = {
+        "root": root,
+        "www": www,
+        "pictureAliases": clean_picture_aliases(root),
+        "id": gid,
+        "title": title or root.name,
+        "staged": staged,
+        "source": source,
+    }
     with State.lock:
-        State.graph = graph_payload
-        State.states = states_load(www, graph_payload)
-        State.game = {
-            "root": root,
-            "www": www,
-            "pictureAliases": clean_picture_aliases(root),
-            "id": gid,
-            "title": title or root.name,
-            "staged": staged,
-            "source": source,
-        }
+        states = states_load(www, graph_payload, index)
+        State.graph, State._index, State.states, State.game = graph_payload, index, states, game
     recent_add(root, www, title or root.name)
 
     # 走缓存时 env 来自 meta.json，而 meta 里没有 screen（MZ 是 816×631，落到默认 624 会
@@ -971,11 +1023,11 @@ def open_game(raw: str) -> dict:
 
     return {
         "ok": True,
-        "title": State.game["title"],
+        "title": game["title"],
         "gameId": gid,
         "root": str(root),
         "www": str(www),
-        "nodes": sum(1 for n in (graph_payload.get("nodes") or []) if _playable(n)),
+        "nodes": index.playable,
         "edges": len(graph_payload.get("edges") or []),
         "staged": staged,
         "stageDir": str(sd),
@@ -988,6 +1040,7 @@ def write_stage() -> dict:
     with State.lock:
         g = State.game
         graph_payload = State.graph
+        index = State.index()
     if not g:
         return {"ok": False, "error": "还没有打开游戏"}
     if not graph_payload.get("nodes"):
@@ -1019,7 +1072,7 @@ def write_stage() -> dict:
         "title": g["title"],
         "root": str(g["root"]),
         "www": str(g["www"]),
-        "nodes": sum(1 for n in (graph_payload.get("nodes") or []) if _playable(n)),
+        "nodes": index.playable,
         "edges": len(graph_payload.get("edges") or []),
         "builtAt": __import__("time").strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -1029,7 +1082,7 @@ def write_stage() -> dict:
         temp_path = Path(tmp.name)
         try:
             with tmp:
-                tmp.write(json.dumps(bundle, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                tmp.writelines(graph_chunks(bundle))
             temp_path.replace(sd / "bundle.json")
         finally:
             temp_path.unlink(missing_ok=True)
@@ -1039,14 +1092,13 @@ def write_stage() -> dict:
     except OSError as exc:
         return {"ok": False, "error": f"写入失败：{exc}"}
 
-    try:
-        states_compact(www)
-    except Exception:
-        pass
-
-    total = sum(f.stat().st_size for f in sd.iterdir() if f.is_file())
     with State.lock:
-        State.game["staged"] = True
+        try:
+            states_compact(g["www"], index)
+        except OSError as exc:
+            print(f"快照压缩失败：{exc}", file=sys.stderr)
+        g["staged"] = True
+    total = sum(f.stat().st_size for f in sd.iterdir() if f.is_file())
     return {
         "ok": True,
         "dir": str(sd),
@@ -1065,17 +1117,30 @@ def unstage() -> dict:
     sd = stage_dir(g["www"])
     if not sd.is_dir():
         return {"ok": False, "error": "没有找到 .stage 目录"}
-    try:
-        shutil.rmtree(sd)
-    except OSError as exc:
-        return {"ok": False, "error": f"删除失败：{exc}"}
     with State.lock:
-        State.game["staged"] = False
-        State.states = {}
+        try:
+            shutil.rmtree(sd)
+        except OSError as exc:
+            return {"ok": False, "error": f"删除失败：{exc}"}
+        if State.game is g:
+            g["staged"] = False
+            State.states = {}
     return {"ok": True, "dir": str(sd)}
 
 
 # ---------------------------------------------------------------- HTTP
+
+def _byte_range(header: str, size: int) -> tuple[int, int] | None:
+    """单段 Range 转成左闭右开区间。多段或未知格式按完整资源返回。"""
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", header.strip(), re.I)
+    if not match or not (match[1] or match[2]):
+        return None
+    if not match[1]:
+        return max(0, size - int(match[2])), size
+    start = int(match[1])
+    stop = min(size, int(match[2]) + 1) if match[2] else size
+    return start, stop
+
 
 class Handler(SimpleHTTPRequestHandler):
     server_version = f"stage/{APP_VERSION}"
@@ -1100,18 +1165,34 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/driver.js":
                 return self._file(DRIVER_JS, "application/javascript; charset=utf-8")
             if path == "/data/graph.json":
-                from .graph import display_layout
-
-                graph = State.graph or {"nodes": [], "edges": [], "game": {}}
+                with State.lock:
+                    graph, index, game = State.graph, State.index(), State.game
+                graph = graph or {"nodes": [], "edges": [], "game": {}}
                 if parse_qs(urlparse(self.path).query).get("view") == ["cards"]:
                     graph = _indexed_graph(graph, cards=True)
-                    graph["savedPositions"] = read_positions(State.game)
-                return self._json({**graph, **display_layout(graph), "stateParents": node_parents(graph),
-                                   "conditions": read_conditions(State.game)})
+                    graph["savedPositions"] = read_positions(game)
+                payload = {**graph, **index.layout, "stateParents": index.parents,
+                           "conditions": read_conditions(game)}
+                if "linePool" not in graph and len(graph["nodes"]) > 2000:
+                    # 完整导出展开全部重复指令和对白，HTTP/1.0 通过连接结束标识响应末尾。
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        for block in graph_chunks(payload):
+                            self.wfile.write(block)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                        pass
+                    return
+                return self._json(payload)
             if path == "/api/ping":
                 return self._json({"ok": True, "app": APP_NAME, "version": APP_VERSION})
             if path == "/api/state":
-                return self._json(State.snapshot())
+                with State.lock:
+                    snapshot = State.snapshot()
+                return self._json(snapshot)
             if path == "/api/view":
                 layout = parse_qs(urlparse(self.path).query).get("layout", ["default"])[0]
                 return self._json({"view": read_view(layout)})
@@ -1140,21 +1221,10 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_error(404)
 
     def do_HEAD(self) -> None:
-        path = unquote(urlparse(self.path).path)
-        target = None
-        if path.startswith("/game/") and State.game:
-            base = Path(State.game["www"]).resolve()
-            t = (base / path[len("/game/"):]).resolve()
-            if str(t).startswith(str(base)) and t.is_file():
-                target = t
-        if target is None:
-            return self.send_error(404)
-        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(target.stat().st_size))
-        self.send_header("Accept-Ranges", "bytes")
-        self.end_headers()
+        # 与 GET 复用图片别名、插件处理和文件长度，仅省略响应体。
+        if unquote(urlparse(self.path).path).startswith("/game/") and State.game:
+            return self.do_GET()
+        return self.send_error(404)
 
     # ---- POST -------------------------------------------------------
     def do_POST(self) -> None:
@@ -1166,6 +1236,8 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/pick-game":
                 return self._pick_game()
             if path == "/api/state":
+                with State.lock:
+                    g, index = State.game, State.index()
                 body = self._body_json()
                 nid = str(body.get("id") or "")
                 st = body.get("state")
@@ -1175,27 +1247,22 @@ class Handler(SimpleHTTPRequestHandler):
                     st = {"in": st, "out": st}
                 if not nid or not isinstance(st, dict) or not st.get("in"):
                     return self._json({"ok": False, "error": "bad payload"}, status=400)
-                with State.lock:
-                    g = State.game
-                    graph = State.graph
                 if not g:
                     return self._json({"ok": False, "error": "没有打开游戏"}, status=400)
-                if not st.get("out"):
-                    parents = node_parents(graph)
-                    if nid in _exit_nodes(graph, parents):
-                        return self._json({"ok": False, "error": "缺少出口快照"}, status=400)
-                sig = ""
-                for n in (graph or {}).get("nodes") or []:
-                    if n.get("id") == nid:
-                        sig = node_sig(n)
-                        break
+                if body.get("gameId", g["id"]) != g["id"]:
+                    return self._json({"ok": False, "error": "游戏已切换"}, status=409)
+                if not st.get("out") and nid in index.exits:
+                    return self._json({"ok": False, "error": "缺少出口快照"}, status=400)
                 try:
-                    n = states_append(g["www"], nid, st, sig)
+                    with State.lock:
+                        if State.game is not g:
+                            return self._json({"ok": False, "error": "游戏已切换"}, status=409)
+                        n = states_append(g["www"], nid, st, index.signature(nid))
+                        State.states[nid] = st
+                        done = len(State.states)
                 except OSError as exc:
                     return self._json({"ok": False, "error": str(exc)}, status=500)
-                with State.lock:
-                    State.states[nid] = st
-                return self._json({"ok": True, "id": nid, "bytes": n, "done": len(State.states)})
+                return self._json({"ok": True, "id": nid, "bytes": n, "done": done})
             if path == "/api/log":
                 body = self._body_json()
                 with State.lock:
@@ -1268,11 +1335,16 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/view":
                 body = self._body_json()
                 layout = parse_qs(urlparse(self.path).query).get("layout", ["default"])[0]
-                return self._json({"ok": save_view(body.get("view"), layout)})
+                with State.lock:
+                    game = State.game
+                    ok = bool(game and body.get("gameId", game["id"]) == game["id"]
+                              and save_view(body.get("view"), layout))
+                return self._json({"ok": ok})
             if path == "/api/close":
                 with State.lock:
                     State.game = None
                     State.graph = {}
+                    State._index = GraphIndex(State.graph)
                     State.states = {}
                 return self._json({"ok": True})
             if path == "/api/unstage":
@@ -1312,41 +1384,38 @@ class Handler(SimpleHTTPRequestHandler):
 
     # ---- 基础 --------------------------------------------------------
     def _node(self, node_id: str) -> None:
-        for n in State.graph.get("nodes", []):
-            if n["id"] == node_id:
-                out = dict(n)
-                src = n.get("source") or {}
-                if State.game and src.get("commonId"):
-                    picture_dir = State.game["www"] / "img" / "pictures"
-                    out["missingPictures"] = [
-                        name for name in src.get("commonPictures", [])
-                        if not any((picture_dir / (name + ext)).is_file()
-                                   for ext in (".png", ".png_", ".rpgmvp"))
-                    ]
-                st = State.states.get(node_id)
-                if src.get("choiceParent"):
-                    parent = State.states.get(src["choiceParent"]) or {}
-                    if parent.get("out"):
-                        out["state"] = parent["out"]
-                        return self._json(out)
-                if st:
-                    # 预览用入口快照：节点起点那一刻的世界
-                    out["state"] = st.get("in") or st
-                return self._json(out)
-        return self.send_error(404, "node not found")
+        with State.lock:
+            n, states, game = State.index().nodes.get(node_id), State.states, State.game
+        if n is None:
+            return self.send_error(404, "node not found")
+        out = dict(n)
+        src = n.get("source") or {}
+        if game and src.get("commonId"):
+            picture_dir = game["www"] / "img" / "pictures"
+            out["missingPictures"] = [
+                name for name in src.get("commonPictures", [])
+                if not any((picture_dir / (name + ext)).is_file()
+                           for ext in (".png", ".png_", ".rpgmvp"))
+            ]
+        st = states.get(node_id)
+        parent = states.get(src.get("choiceParent")) or {}
+        if parent.get("out"):
+            out["state"] = parent["out"]
+        elif st:
+            out["state"] = st.get("in") or st
+        return self._json(out)
 
     def _gen(self, node_id: str) -> None:
         with State.lock:
-            graph, states, g = State.graph, State.states, State.game
+            index, states, g = State.index(), State.states, State.game
         if not g:
             return self._json({"ok": False, "error": "没有打开游戏"}, status=400)
-        node = next((n for n in (graph.get("nodes") or []) if n["id"] == node_id), None)
+        node = index.nodes.get(node_id)
         if node is None:
             return self._json({"ok": False, "error": "没有这个节点"}, status=404)
         if not _playable(node):
             return self._json({"ok": False, "error": "这是虚拟起点，不能生成"}, status=400)
-        parents = node_parents(graph)
-        pid = parents.get(node_id)
+        pid = index.parents.get(node_id)
         if pid:
             ps = states.get(pid)
             # 父节点的出口状态 = 这个节点的起点
@@ -1359,14 +1428,10 @@ class Handler(SimpleHTTPRequestHandler):
             pstate = base.get("in") or base.get("out")
             if not pstate:
                 return self._json({"ok": False, "error": "先要基准状态", "need": BASE_ID})
-        parent_edge = next(
-            (e for e in graph.get("edges", []) if e["from"] == pid and e["to"] == node_id and not e.get("weak")),
-            {},
-        )
         return self._json({
             "ok": True, "node": node, "parent": pid, "parentState": pstate,
-            "pre": parent_edge.get("pre", []),
-            "needsExit": node_id in _exit_nodes(graph, parents),
+            "pre": index.pre.get(node_id, []),
+            "needsExit": node_id in index.exits,
         })
 
     def _game(self, rel: str) -> None:
@@ -1395,15 +1460,46 @@ class Handler(SimpleHTTPRequestHandler):
         path = Path(path)
         if not path.is_file():
             raise FileNotFoundError(path)
-        data = path.read_bytes()
         if ctype is None:
             ctype = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
             if ctype.startswith("text/") or ctype == "application/javascript":
                 ctype += "; charset=utf-8"
-        return self._bytes(data, ctype)
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            span = None
+            if self.command == "GET" and "Range" in self.headers and "If-Range" not in self.headers:
+                span = _byte_range(self.headers["Range"], size)
+            start, stop = span or (0, size)
+            if span and start >= stop:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206 if span else 200)
+            if span:
+                self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{size}")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(stop - start))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            stream.seek(start)
+            remaining = stop - start
+            try:
+                while remaining:
+                    block = stream.read(min(256 * 1024, remaining))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    remaining -= len(block)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
 
     def _json(self, obj, status: int = 200) -> None:
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return self._bytes(body, "application/json; charset=utf-8", status)
 
     def _bytes(self, data: bytes, ctype: str, status: int = 200) -> None:
@@ -1411,11 +1507,13 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
         try:
-            self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # 刷新页面可能在保存成功后断开连接，此时不能再向同一连接写 500。
+            self.close_connection = True
 
 
 def serve(port: int, open_browser: bool = True, initial: str | None = None) -> None:

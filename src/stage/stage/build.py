@@ -89,12 +89,12 @@ def build_graph(game_root: str):
 
 def _write_graph(g, out: Path) -> None:
     from . import graph as gm
+    from .bundle import graph_chunks
 
     (out / "data").mkdir(parents=True, exist_ok=True)
     payload = gm.to_payload(g)
-    (out / "data" / "graph.json").write_text(
-        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
-    )
+    with (out / "data" / "graph.json").open("wb") as stream:
+        stream.writelines(graph_chunks(payload))
     game = g.game
     www = game.data_dir.parent
     (out / "data" / "env.json").write_text(

@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from typing import Any, Iterable, Optional
+from typing import Iterable, Optional
 
 from . import opcodes as op
 from .model import BranchBlock, GameData, Line, Picture
@@ -29,8 +29,10 @@ _EFFECT_CODES = op.BREAKING | {
 
 
 class Interpreter:
-    def __init__(self, game: GameData, warnings: Optional[list[str]] = None):
+    def __init__(self, game: GameData, warnings: Optional[list[str]] = None, *, audit_images: bool = True):
         self.game = game
+        # 剧情图只使用指令产生的图层。仅静态提取报告需要扫描文件和脚本中的资源名。
+        self.audit_images = audit_images
         self.warnings = warnings if warnings is not None else []
         self.all_picture_names: set[str] = set()  # 所有被引用过的图（用于孤儿资源报告）
         self.pic_file_ok: dict[str, bool] = {}
@@ -475,7 +477,7 @@ class Interpreter:
             pass
 
     def _note_picture(self, name: str) -> None:
-        if not name:
+        if not self.audit_images or not name:
             return
         self.all_picture_names.add(name)
         if name not in self.pic_file_ok:
@@ -487,7 +489,7 @@ class Interpreter:
 
     def _scan_script(self, params: list, idx: int) -> None:
         """启发式：脚本里若出现已知图片名，视为引用。"""
-        if not params:
+        if not self.audit_images or not params:
             return
         text = str(params[0]) if params else ""
         if not text or text in self._scanned_scripts:

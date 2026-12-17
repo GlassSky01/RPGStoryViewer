@@ -13,10 +13,8 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Optional
 
 from rpgcg import detect as detect_mod
-from rpgcg import extract as extract_mod
 from rpgcg import loaders
 from rpgcg.model import GameData, Line
 from rpgcg.simulate import Interpreter
@@ -350,8 +348,8 @@ def _map_entries(game: GameData) -> dict[int, tuple[int, int, int]]:
     if start_map:
         entry[start_map] = (start_x, start_y, -1)
 
-    # 收集所有出图传送：(from, to, x, y, 排序键)
-    edges: list[tuple[int, int, int, int, tuple]] = []
+    # 按来源地图收集出图传送：(to, x, y, 排序键)
+    edges: dict[int, list[tuple[int, int, int, tuple]]] = {}
     for mid in sorted(game.maps):
         for ev in game.maps[mid].get("events") or []:
             if not ev:
@@ -363,11 +361,9 @@ def _map_entries(game: GameData) -> dict[int, tuple[int, int, int]]:
                     p = cmd.get("parameters") or []
                     if len(p) < 4 or int(p[0]) != 0:
                         continue
-                    edges.append(
-                        (mid, int(p[1]), int(p[2]), int(p[3]),
-                         (mid, ev.get("id") or 0, pi))
+                    edges.setdefault(mid, []).append(
+                        (int(p[1]), int(p[2]), int(p[3]), (ev.get("id") or 0, pi))
                     )
-    edges.sort(key=lambda e: e[4])
 
     # BFS：每张图取「最早能到达它的那条传送」
     from collections import deque
@@ -376,8 +372,8 @@ def _map_entries(game: GameData) -> dict[int, tuple[int, int, int]]:
     seen = {start_map}
     while q:
         cur = q.popleft()
-        for frm, to, x, y, _k in edges:
-            if frm != cur or to in seen:
+        for to, x, y, _k in sorted(edges.get(cur, ()), key=lambda e: e[3]):
+            if to in seen:
                 continue
             seen.add(to)
             entry[to] = (x, y, cur)
@@ -491,13 +487,10 @@ def _build_edges(graph: Graph) -> None:
     graph.edges = edges
 
 
-def _reaches(graph: Graph, src: str, dst: str) -> bool:
+def _reaches(adj: dict[str, set[str]], src: str, dst: str) -> bool:
     """src 能否沿现有边走到 dst（用来自检新加的一条边会不会成环）。"""
     if src == dst:
         return True
-    adj: dict[str, list[str]] = {}
-    for e in graph.edges:
-        adj.setdefault(e["from"], []).append(e["to"])
     stack = [src]
     seen = {src}
     while stack:
@@ -597,6 +590,7 @@ def _merge_choice_trees(graph: Graph) -> None:
             trees.setdefault(node.unit, []).append(node)
 
     groups = {}
+    segment_ids, segment_keys = {}, {}
     for tree in trees.values():
         tree.sort(key=lambda n: n.order)
         root = tree[0].source
@@ -605,7 +599,13 @@ def _merge_choice_trees(graph: Graph) -> None:
         for node in tree:
             choice = node.source.get("choice") or {}
             targets = [(idx, target[len(node.unit):]) for idx, target in choice.get("targets", {}).items()]
-            parts.append((node.id[len(node.unit):], node.branch, _comparison_segment(node),
+            # 汇合段可能被整棵树反复引用。只将其完整内容比较一次，树键中用编号代替。
+            # 根节点额外忽略定向，不能与子节点共用同一条比较结果。
+            identity = (id(node.source["segment"]), node.id == node.unit)
+            if identity not in segment_ids:
+                value = json.dumps(_comparison_segment(node), sort_keys=True, ensure_ascii=False)
+                segment_ids[identity] = segment_keys.setdefault(value, len(segment_keys))
+            parts.append((node.id[len(node.unit):], node.branch, segment_ids[identity],
                           choice.get("params"), targets))
         key = json.dumps([root.get("conditions"), root.get("trigger"), parts],
                          sort_keys=True, ensure_ascii=False)
@@ -702,11 +702,16 @@ def _build_switch_edges(graph: Graph, unit_info) -> None:
         needs_of[unit_key] = list(ctx.get("needs") or [])
         for sw in on:
             setters.setdefault(sw, []).append((order, unit_key))
+    candidates = {sw: sorted(set(items))[-2:] for sw, items in setters.items()}
+    # 重复边和成环检查都使用同一张邻接表，新加入的开关边必须立即可见。
+    adj: dict[str, set[str]] = {}
+    for edge in graph.edges:
+        adj.setdefault(edge["from"], set()).add(edge["to"])
 
     def resolve(sw: int, hops: int, seen: set, chain: list[str]) -> list[tuple[str, int, list[str]]]:
         """打开 sw 的**有台词**单元 [(unit, 穿透了几跳, 途经的无台词页)]。"""
         out: list[tuple[str, int, list[str]]] = []
-        for _o, u in sorted(set(setters.get(sw, [])))[-2:]:
+        for _o, u in candidates.get(sw, ()):
             if u in seen:
                 continue
             if u in by_unit:
@@ -720,11 +725,9 @@ def _build_switch_edges(graph: Graph, unit_info) -> None:
         return out
 
     def add_edge(src_node: Node, target: Node, sw: int, hops: int, chain: list[str]) -> None:
-        if src_node is target:
+        if src_node is target or target.id in adj.get(src_node.id, ()):
             return
-        if _reaches(graph, target.id, src_node.id):
-            return
-        if any(e["from"] == src_node.id and e["to"] == target.id for e in graph.edges):
+        if _reaches(adj, target.id, src_node.id):
             return
         edge = {
             "from": src_node.id,
@@ -741,6 +744,7 @@ def _build_switch_edges(graph: Graph, unit_info) -> None:
         if units:
             edge["pre"] = units
         graph.edges.append(edge)
+        adj.setdefault(src_node.id, set()).add(target.id)
 
     for unit_key, ctx, _lines, _on, _cmds in unit_info:
         target = by_unit.get(unit_key)
@@ -822,39 +826,36 @@ def _scc(ids: list[str], adj: dict[str, list[str]]) -> list[list[str]]:
     return comps
 
 
-def _longest_path(cadj: dict[int, list[int]]) -> dict[int, int]:
-    """缩点后的 DAG 上取最长路：边 u→v 保证 depth[v] = max(depth[u]+1)。"""
+def _directed_depths(adj: dict[str, list[str]]) -> dict[str, int]:
+    """先按拓扑序计算最长路，只对环及其下游做强连通分量分解。"""
     from collections import deque
 
-    indeg = {c: 0 for c in cadj}
-    for c, outs in cadj.items():
+    indeg = dict.fromkeys(adj, 0)
+    for outs in adj.values():
         for d in outs:
             indeg[d] += 1
-    depth = {c: 0 for c in cadj}
-    q = deque([c for c, d in indeg.items() if d == 0])
+    depth = dict.fromkeys(adj, 0)
+    q = deque(c for c, d in indeg.items() if d == 0)
     while q:
         c = q.popleft()
-        for d in cadj[c]:
+        for d in adj[c]:
             if depth[d] < depth[c] + 1:
                 depth[d] = depth[c] + 1
             indeg[d] -= 1
             if indeg[d] == 0:
                 q.append(d)
+    remaining = [n for n, count in indeg.items() if count]
+    if remaining:
+        # 剩余节点的出边只会指向剩余节点。Kosaraju 按缩点后的拓扑序返回各分量。
+        for component in _scc(remaining, adj):
+            level = max(depth[n] for n in component)
+            members = set(component)
+            for n in component:
+                depth[n] = level
+                for child in adj[n]:
+                    if child not in members and depth[child] <= level:
+                        depth[child] = level + 1
     return depth
-
-
-def _directed_depths(adj: dict[str, list[str]]) -> dict[str, int]:
-    """将强连通分量放在同一层，再按分量之间的有向边分层。"""
-    comps = _scc(list(adj), adj)
-    cid: dict[str, int] = {nid: c for c, members in enumerate(comps) for nid in members}
-    cadj: dict[int, list[int]] = {c: [] for c in range(len(comps))}
-    for a, outs in adj.items():
-        for b in outs:
-            ca, cb = cid[a], cid[b]
-            if ca != cb and cb not in cadj[ca]:
-                cadj[ca].append(cb)
-    cdepth = _longest_path(cadj)
-    return {nid: cdepth[c] for nid, c in cid.items()}
 
 
 def _ranks(graph: Graph) -> dict[str, int]:
@@ -1019,58 +1020,39 @@ def _layout(graph: Graph) -> dict[str, dict]:
             green_of.setdefault(e["to"], set()).add(e["from"])
 
     for p, kids in children.items():
-        greens = [c for c in kids if p in green_of.get(c, ())]
-        others = [c for c in kids if c not in greens]
+        greens, others = [], []
+        for child in kids:
+            if p in green_of.get(child, ()):
+                greens.append(child)
+            else:
+                others.append(child)
         greens.sort(key=lambda c: _node_key(by[c]))
         others.sort(key=lambda c: _node_key(by[c]))
         half = len(others) // 2
         children[p] = others[:half] + greens + others[half:]
 
-    depth: dict[str, int] = {}
-
-    def dep(n: str, guard: int = 0) -> int:
-        if n in depth:
-            return depth[n]
-        if guard > 200 or n not in parent:
-            depth[n] = 0
-            return 0
-        depth[n] = dep(parent[n], guard + 1) + 1
-        return depth[n]
-
-    for nid in by:
-        dep(nid)
-
-    width: dict[str, int] = {}
-
-    def wid(n: str) -> int:
-        if n in width:
-            return width[n]
-        kids = children.get(n) or []
-        width[n] = 1 if not kids else sum(wid(c) for c in kids)
-        return width[n]
-
-    for nid in by:
-        wid(nid)
-
-    x: dict[str, float] = {}
-
-    def place(n: str, left: float) -> None:
-        kids = children.get(n) or []
-        if not kids:
-            x[n] = left + 0.5
-            return
-        cur = left
-        for c in kids:
-            place(c, cur)
-            cur += wid(c)
-        x[n] = (x[kids[0]] + x[kids[-1]]) / 2.0
-
+    # 叶子按深度优先顺序各占一列。倒序用首尾子节点居中，不必递归求子树宽度。
     roots = [nid for nid in by if nid not in parent and not by[nid].hidden]
     roots.sort(key=lambda r: _node_key(by[r]))
-    cur = 0.0
-    for r in roots:
-        place(r, cur)
-        cur += wid(r)
+    stack = list(reversed(roots))
+    depth = dict.fromkeys(by, 0)
+    x = {}
+    internal = []
+    cursor = 0.5
+    while stack:
+        nid = stack.pop()
+        kids = children.get(nid)
+        if not kids:
+            x[nid] = cursor
+            cursor += 1
+            continue
+        internal.append(nid)
+        for child in reversed(kids):
+            depth[child] = depth[nid] + 1
+            stack.append(child)
+    for nid in reversed(internal):
+        kids = children[nid]
+        x[nid] = (x[kids[0]] + x[kids[-1]]) / 2.0
 
     pos = {nid: {"depth": depth[nid], "x": x.get(nid, 0.0)} for nid in by}
     for n in graph.nodes:
@@ -1137,7 +1119,7 @@ def refresh_common_previews(www, payload: dict) -> None:
     game = GameData(www, www / "data", www / "img")
     events = json.loads((game.data_dir / "CommonEvents.json").read_text("utf-8-sig"))
     game.common_events = {event["id"]: event for event in events if event}
-    interp = Interpreter(game)
+    interp = Interpreter(game, audit_images=False)
     for node in nodes:
         src = node["source"]
         if src["commonId"] not in game.common_events:
@@ -1377,7 +1359,7 @@ def _choice_commands(game, commands, stack=()):
     return result
 
 
-def _choice_parts(commands):
+def _choice_parts(commands, *, lowered=None, limit=None):
     """只在当前执行层切开，不能把条件块内未经判定的选项提升为必选。"""
     for start, cmd in enumerate(commands):
         if cmd["code"] != 102 or cmd.get("indent"):
@@ -1392,6 +1374,7 @@ def _choice_parts(commands):
             elif row["code"] == 404:
                 options = []
                 labels = (cmd.get("parameters") or [[]])[0] or []
+                overflow = limit is not None and len(markers) > limit
                 for i, at in enumerate(markers):
                     marker = commands[at]
                     if marker["code"] == 403:
@@ -1402,21 +1385,36 @@ def _choice_parts(commands):
                         if not isinstance(idx, int) or not 0 <= idx < len(labels):
                             return commands, []
                         label = f"{idx + 1}. {labels[idx]}"
+                    if overflow:
+                        # 仍校验所有选项编号，但不为将被丢弃的子节点复制指令。
+                        continue
                     stop = markers[i + 1] if i + 1 < len(markers) else end
-                    body = [dict(c, indent=max(0, c.get("indent", 0) - 1))
-                            for c in commands[at + 1:stop]]
+                    body = []
+                    for c in commands[at + 1:stop]:
+                        # 同一页的汇合段可能从多条路径进入，降一层的结果只读共享。
+                        if lowered is None:
+                            body.append(dict(c, indent=max(0, c.get("indent", 0) - 1)))
+                        else:
+                            key = id(c)
+                            if key not in lowered:
+                                lowered[key] = dict(c, indent=max(0, c.get("indent", 0) - 1))
+                            body.append(lowered[key])
                     if body and body[-1]["code"] == 0:
                         body.pop()
                     options.append((idx, label, body + commands[end + 1:]))
+                if overflow:
+                    return commands, None
                 if options:
                     return commands[:start], options
                 break
     return commands, []
 
 
-def _choice_segment(commands):
+def _choice_segment(commands, *, lowered=None, limit=None):
     """条件内的选择保留原判断，只有走到标记才停下并弹窗。"""
-    prefix, options = _choice_parts(commands)
+    prefix, options = _choice_parts(commands, lowered=lowered, limit=limit)
+    if options is None:
+        return commands, None, None
     if options:
         return prefix, options, {"params": commands[len(prefix)]["parameters"]}
     stack = {}
@@ -1462,33 +1460,47 @@ def _choice_segment(commands):
     return commands, [], None
 
 
+def _terminated_segment(commands):
+    segment = list(commands)
+    if not segment or segment[-1]["code"] != 0 or segment[-1].get("indent"):
+        segment.append({"code": 0, "indent": 0, "parameters": []})
+    return segment, json.dumps(segment, ensure_ascii=False)
+
+
 def _expand_choices(graph, pages):
     """每条路径保留自己的汇合段，避免用兄弟分支的出口作为入口。"""
     exits = {}
     branches = []
-    interp = Interpreter(graph.game)
+    interp = Interpreter(graph.game, audit_images=False)
     for root in list(graph.nodes):
         if root.id not in pages:
             continue
         queue = [(root, pages[root.id], set(), {})]
+        splits = {}
+        lowered = {}
         segments = {}
         leaves = []
         for node, commands, inherited, pictures in queue:
-            if node.branch:
-                commands = _choice_commands(graph.game, commands)
-            prefix, options, choice = _choice_segment(commands)
-            if len(queue) + len(options) > 256:
+            # 空分支和汇合段经常共用相同的指令对象。队列持有这些对象直到整页结束。
+            # 只复用拆分结果，每个选择仍有独立的目标表和入口画面。
+            path = (bool(node.branch), tuple(map(id, commands)))
+            if path not in splits:
+                expanded = _choice_commands(graph.game, commands) if node.branch else commands
+                prefix, options, choice = _choice_segment(expanded, lowered=lowered, limit=256 - len(queue))
+                splits[path] = expanded, _terminated_segment(prefix), options, choice
+            expanded, (segment, segment_key), options, choice = splits[path]
+            if options is None or len(queue) + len(options) > 256:
                 graph.game.warnings.append(f"{node.id} 选项路径过多，剩余部分保留原事件")
-                prefix, options = commands, []
-            segment = list(prefix)
-            if not segment or segment[-1]["code"] != 0 or segment[-1].get("indent"):
-                segment.append({"code": 0, "indent": 0, "parameters": []})
+                if options is not None:
+                    segment, segment_key = _terminated_segment(expanded)
+                    splits[path] = expanded, (segment, segment_key), None, None
+                options = []
             # 汇合段常被多个选项重复引用。仅在同一棵树、指令和入口图层都一致时复用。
-            key = json.dumps([segment, [pic.to_dict() for pic in pictures.values()]], ensure_ascii=False)
+            key = segment_key, json.dumps([pic.to_dict() for pic in pictures.values()], ensure_ascii=False)
             if key not in segments:
                 lines = interp.run(segment, node.source, initial_pics=pictures)
-                segments[key] = lines, interp.steps, interp.switch_writes, interp.pics
-            node.lines, steps, writes, exit_pictures = segments[key]
+                segments[key] = segment, lines, interp.steps, interp.switch_writes, interp.pics
+            segment, node.lines, steps, writes, exit_pictures = segments[key]
             node.source.pop("staticSteps", None)
             if steps and any(isinstance(step, dict) for step in steps):
                 node.source["staticSteps"] = steps
@@ -1504,7 +1516,7 @@ def _expand_choices(graph, pages):
                 leaves.append(node)
                 continue
             # 生成只执行 segment，预览额外使用原生 102 的窗口参数。
-            choice["targets"] = {}
+            choice = {**choice, "targets": {}}
             for i, (idx, label, rest) in enumerate(options, 1):
                 source = dict(root.source, replayParent=node.id, choiceParent=node.id)
                 source.pop("segment", None)
@@ -1536,10 +1548,10 @@ def build(game_root: str) -> Graph:
     game = detect_mod.detect(game_root)
     loaders.load(game)
 
-    interp = Interpreter(game)
+    interp = Interpreter(game, audit_images=False)
     graph = Graph(game=game)
 
-    unit_info: list[tuple[str, dict, list[Line], set[int]]] = []
+    unit_info: list[tuple[str, dict, list[Line], set[int], list[dict]]] = []
     pages = {}
     entries = _map_entries(game)
     for idx, (ctx, cmds, page) in enumerate(_iter_units(game)):
@@ -1579,6 +1591,7 @@ def build(game_root: str) -> Graph:
     _add_start_node(graph)
     # 跨地图的落点改成「父页 201 的目标格」（走门，不是床上）
     _fix_landing(graph, unit_info)
+    del unit_info  # 选项树会替换整页对白，释放旧行和未使用的上下文。
 
     _expand_choices(graph, pages)
     pos = _layout(graph)

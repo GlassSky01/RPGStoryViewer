@@ -8,6 +8,48 @@ from stage import graph, server
 
 
 class LoadingTests(unittest.TestCase):
+    def test_position_deltas_reuse_the_base_and_cannot_resurrect_a_reset(self):
+        with TemporaryDirectory() as folder, patch.object(server.State, "game", {"id": "g", "www": Path(folder)}):
+            game = server.State.game
+            args = {"gameId": "g", "mode": "simplified"}
+            snapshot = {"time": 11, "base": {"a": [1, 2], "b": [3, 4]}, "moved": {"a": [1, 0]}}
+            patch_b = {"previous": 11, "time": 12, "moved": {"b": [-1.5, 4]}}
+            patch_a = {"previous": 12, "time": 13, "moved": {"a": [9, 2]}}
+            self.assertFalse(server.save_positions({**args, "delta": patch_b}))
+            self.assertTrue(server.save_positions({**args, "snapshot": snapshot}))
+            self.assertTrue(server.save_positions({**args, "mode": "default", "snapshot": snapshot}))
+            path = Path(folder) / ".stage" / "positions.json"
+            original = path.read_bytes()
+            with patch.object(server, "_write_positions", wraps=server._write_positions) as write:
+                self.assertFalse(server.save_positions({**args, "delta": patch_a}))
+                self.assertTrue(server.save_positions({**args, "delta": patch_b}))
+                self.assertTrue(server.save_positions({**args, "delta": patch_a}))
+            self.assertEqual([c.args[0].name for c in write.call_args_list], ["positions-delta.json"] * 2)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertFalse(server.save_positions({**args, "delta": patch_b}))
+            self.assertTrue(server.save_positions({**args, "snapshot": {"time": 12}}))
+            server._frozen_positions.cache_clear()
+            positions = server.read_positions(game)
+            self.assertEqual(positions["default"], snapshot)
+            self.assertEqual(positions["simplified"], {
+                "time": 13, "base": snapshot["base"], "moved": {"a": [9, 2], "b": [-1.5, 4]}})
+            old_delta = path.with_name("positions-delta.json").read_bytes()
+            self.assertTrue(server.save_positions({**args, "snapshot": {"time": 14}}))
+            path.with_name("positions-delta.json").write_bytes(old_delta)
+            self.assertFalse(server.save_positions({**args, "delta": {**patch_a, "previous": 13, "time": 15}}))
+            self.assertEqual(server.read_positions(game)["simplified"], {"time": 14})
+            self.assertEqual(server.read_positions(game)["default"], snapshot)
+
+    def test_invalid_position_updates_leave_the_snapshot_intact(self):
+        with TemporaryDirectory() as folder, patch.object(server.State, "game", {"id": "g", "www": Path(folder)}):
+            args = {"gameId": "g", "mode": "page-first"}
+            snapshot = {"time": 1, "base": {"a": [1, 2]}}
+            self.assertTrue(server.save_positions({**args, "snapshot": snapshot}))
+            for moved in ({}, {"b": [1, 2]}, {"a": [1]}, {"a": [True, 1]}, {"a": ["3", 2]}, {"a": [0, float("nan")]}):
+                delta = {"time": 2, "previous": 1, "moved": moved}
+                self.assertFalse(server.save_positions({**args, "delta": delta}))
+            self.assertEqual(server.read_positions(server.State.game), {"page-first": snapshot})
+
     def test_positions_are_scoped_and_reset_survives_delayed_save(self):
         with TemporaryDirectory() as folder, patch.object(server.State, "game", {"id": "g", "www": Path(folder)}):
             body = {"gameId": "g", "mode": "default", "snapshot": {"time": 1, "base": {"a": [3, 4]}}}

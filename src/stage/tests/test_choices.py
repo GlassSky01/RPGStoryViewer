@@ -201,6 +201,64 @@ class ChoiceTests(unittest.TestCase):
             for line in n.lines:
                 self.assertEqual(n.source["segment"][line.src["cmd"]]["code"], 101)
 
+    def test_shared_choice_tail_keeps_separate_targets(self):
+        nodes = self.expand([
+            cmd(102, 0, ["left", "right"]), cmd(402, 0, 0), cmd(0, 1),
+            cmd(402, 0, 1), cmd(0, 1), cmd(404), *say("shared"),
+            cmd(102, 0, ["next"]), cmd(402, 0, 0), *say("end", 1), cmd(404), cmd(0),
+        ])
+        left, right = nodes["root-c1"].source, nodes["root-c2"].source
+        self.assertIs(left["segment"], right["segment"])
+        self.assertEqual(left["choice"]["targets"], {"0": "root-c1-c1"})
+        self.assertEqual(right["choice"]["targets"], {"0": "root-c2-c1"})
+        self.assertEqual(nodes["root-c2-c1"].source["replayParent"], "root-c2")
+
+    def test_topological_depth_preserves_cycle_entries_and_parallel_edges(self):
+        adj = {"a": ["b", "b", "d"], "b": ["c"], "c": ["d"], "d": ["c", "e"],
+               "e": ["e", "f"], "f": [], "alone": []}
+        self.assertEqual(graph._directed_depths(adj),
+                         {"a": 0, "b": 1, "c": 2, "d": 2, "e": 3, "f": 4, "alone": 0})
+
+    def test_deep_tree_does_not_recurse_or_reset_depth(self):
+        nodes = [graph.Node(str(i), str(i), 0) for i in range(1500)]
+        self.graph.nodes = nodes[::-1]
+        self.graph.edges = [{"kind": "page", "from": a.id, "to": b.id} for a, b in zip(nodes, nodes[1:])]
+        pos = graph._layout(self.graph)
+        self.assertEqual(pos["1499"], {"x": 0.5, "depth": 1499})
+
+    def test_overflow_keeps_original_segment_and_warning(self):
+        labels = [str(i) for i in range(256)]
+        commands = [cmd(102, 0, labels), *[cmd(402, 0, i) for i in range(256)], cmd(404), cmd(0)]
+        nodes = self.expand(commands)
+        self.assertEqual(list(nodes), ["root"])
+        self.assertEqual(nodes["root"].source["segment"], commands)
+        self.assertTrue(any("root 选项路径过多" in w for w in self.game.warnings))
+
+    def test_stage_does_not_scan_images_but_extractor_still_reports_them(self):
+        commands = [cmd(231, 0, 1, "hero"), cmd(355, 0, 'show("script_image")'), *say("line"), cmd(0)]
+        with patch.object(self.game, "find_image", return_value=None) as find, \
+             patch.object(self.game, "list_images", return_value=["script_image"]) as images:
+            node = self.expand(commands)["root"]
+            self.assertEqual(node.cgs, ["hero"])
+            find.assert_not_called()
+            images.assert_not_called()
+            interp = graph.Interpreter(self.game)
+            interp.run(commands, {})
+            self.assertEqual(interp.unresolved, {"hero", "script_image"})
+
+    def test_switch_edges_see_new_edges_and_skip_cycles(self):
+        self.graph.nodes = [graph.Node(n, n, 0) for n in "abcd"]
+        self.graph.edges = [{"from": "a", "to": "b", "kind": "page"}]
+        units = [
+            ("b", {"needs": [1]}, [], {2}, []),
+            ("c", {"needs": [2, 2]}, [], {3}, []),
+            ("d", {"needs": [3]}, [], {4}, []),
+            ("a", {"needs": [4]}, [], {1}, []),
+        ]
+        graph._build_switch_edges(self.graph, units)
+        self.assertEqual([(e["from"], e["to"]) for e in self.graph.edges],
+                         [("a", "b"), ("b", "c"), ("c", "d")])
+
     def test_common_event_and_switch(self):
         self.game.common_events[1] = {"list": [
             cmd(102, 0, ["yes", "no"]), cmd(402, 0, 0), cmd(121, 1, 7, 7, 0),

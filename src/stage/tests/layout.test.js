@@ -37,31 +37,58 @@ test('dense graphs bound crossing comparisons without changing small graphs', ()
 test('large graph mounts only readable cards near the viewport and detaches them on zoom out', () => {
   const visible = new Set();
   const graphCards = Array.from({ length: 3000 }, (_, i) => ({
-    graphBounds: [i * 210, 0, i * 210 + 158, 52],
-    remove() { visible.delete(this); },
-    loadDetails() { this.loaded = true; }
+    node: { id: String(i), title: 'a' }, id: String(i), element: null,
+    top: 0, graphBounds: [i * 210, 0, i * 210 + 158, 52]
   }));
+  let created = 0;
+  function createElementNS(ns, tag) {
+    if (tag === 'g') created++;
+    return { tag, children: [], dataset: {}, classList: { toggle() {} },
+      addEventListener() {}, setAttribute() {}, appendChild(child) { this.children.push(child); },
+      remove() { visible.delete(this); } };
+  }
   const view = { x: 0, y: 0, k: 0.01 };
   const context = vm.createContext({
-    state: { view }, graphCards, mountedCards: new Set(), largeGraph: true,
+    state: { view, groups: {} }, graphCards, mountedCards: new Set(), largeGraph: true,
+    document: { createElementNS }, NW: 158, NH: 52,
     graphwrap: { clientWidth: 800, clientHeight: 600 }, graphMoving: false,
     cardLayer: { appendChild(g) { visible.add(g); } },
     root: { getAttribute() {}, setAttribute() {}, classList: { toggle() {} } },
     edgeCanvas: {}, drawMovingEdges() {}, OVERVIEW_SCALE: 0.2
   });
-  vm.runInContext(src.slice(src.indexOf('  function intersects('), src.indexOf('  function renderEdgeRaster')) +
+  vm.runInContext(src.slice(src.indexOf('  function showCardDetails'), src.indexOf('  var pendingRedraw')) +
+    src.slice(src.indexOf('  function mountCard'), src.indexOf('  function positionCard')) +
+    src.slice(src.indexOf('  function el('), src.indexOf('  function renderEdgeRaster')) +
     src.slice(src.indexOf('  function drawGraphFrame'), src.indexOf('  function scheduleGraphFrame')), context);
+  context.cardIndex = context.spatialIndex(graphCards);
   context.drawGraphFrame();
   assert.equal(visible.size, 0);
+  assert.equal(created, 0);
+  view.k = 0.25;
+  context.drawGraphFrame();
+  assert(created < 20);
+  const first = graphCards[0].element;
+  assert.equal(first.children.length, 1);
+  view.k = 0.5;
+  context.graphMoving = true;
+  context.drawGraphFrame();
+  assert.equal(first.children.length, 1);
+  context.graphMoving = false;
+  context.drawGraphFrame();
+  assert(first.children.some(el => el.tag === 'text'));
   view.k = 1;
   context.drawGraphFrame();
-  assert(graphCards[0].loaded && visible.size < 10);
+  assert.equal(first, graphCards[0].element);
+  assert(first.children.some(el => el.tag === 'text') && visible.size < 10);
   view.x = -21000;
   context.drawGraphFrame();
-  assert(!visible.has(graphCards[0]) && visible.has(graphCards[100]));
+  assert(!visible.has(first) && visible.has(graphCards[100].element));
+  assert.equal(graphCards[0].element, null);
   view.k = 0.01;
   context.drawGraphFrame();
   assert.equal(visible.size, 0);
+  assert(graphCards.every(c => c.element === null));
+  assert(created < 30);
 });
 
 function arrange(edges, mode = 'default', inspect) {

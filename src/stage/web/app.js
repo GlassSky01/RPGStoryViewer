@@ -60,7 +60,14 @@
     return;
   }
 
-  var layoutRun = 0;
+  var layoutRun = 0, cancelLayout = null;
+  var layoutScript = document.currentScript.src;
+
+  function stopLayout() {
+    layoutRun++;
+    if (cancelLayout) cancelLayout();
+  }
+
   function backgroundLayout() {
     var cards = new Map();
     var vis = state.vis.map(function (n) {
@@ -78,11 +85,24 @@
     var groups = {};
     Object.keys(state.groups).forEach(function (id) { groups[id] = true; });
     return new Promise(function (resolve, reject) {
-      var worker = new Worker('/app.js?v=53');
-      worker.onmessage = function (e) { worker.terminate(); resolve(e.data); };
-      worker.onerror = function (e) { worker.terminate(); reject(new Error(e.message)); };
-      worker.postMessage({ vis: vis, cardEdges: links, groups: groups, repOf: state.repOf,
-        layoutMode: state.layoutMode, displayDepth: state.displayDepth, graph: { stateParents: state.graph.stateParents } });
+      var worker = new Worker(layoutScript);
+      function finish(value, error) {
+        if (cancelLayout !== cancel) return;
+        cancelLayout = null;
+        worker.onmessage = worker.onerror = worker.onmessageerror = null;
+        worker.terminate();
+        if (error) reject(error);
+        else resolve(value);
+      }
+      // 终止 Worker 不会触发回调，同时结束旧的 await，让版本检查丢弃它。
+      function cancel() { finish(null); }
+      cancelLayout = cancel;
+      worker.onmessage = function (e) { finish(e.data); };
+      worker.onerror = worker.onmessageerror = function (e) { finish(null, new Error(e.message || '布局消息错误')); };
+      try {
+        worker.postMessage({ vis: vis, cardEdges: links, groups: groups, repOf: state.repOf,
+          layoutMode: state.layoutMode, displayDepth: state.displayDepth, graph: { stateParents: state.graph.stateParents } });
+      } catch (err) { finish(null, err); }
     });
   }
 
@@ -95,14 +115,33 @@
   var edgeContext = edgeCanvas.getContext('2d');
   var graphCards = [];
   var graphEdges = [];
+  var cardIndex, edgeIndex;
   var largeGraph = false, cardLayer, cardById = new Map(), mountedCards = new Set();
   var OVERVIEW_SCALE = 0.2;
+  // 拖动时暂缓绘制不足 7px 的文字，停稳后恢复原来的细节阈值。
+  function showCardDetails() { return state.view.k >= (largeGraph && graphMoving ? 0.65 : 0.3); }
+  var pendingRedraw = null;
   function invalidateOverview() {
-    if (!largeGraph || state.view.k >= OVERVIEW_SCALE) return;
-    edgeRaster = null;
-    scheduleGraphFrame();
+    clearTimeout(pendingRedraw);
+    pendingRedraw = null;
+    fullOverview = null;
+    if (edgeRaster && edgeRaster.overview) edgeRaster = null;
+    if (largeGraph && state.view.k < OVERVIEW_SCALE) scheduleGraphFrame();
   }
-  var edgeRaster = null;
+  function refreshPendingCard(card) {
+    // 生成更新只影响卡片的透明度，合并总览重绘，视口缓存之外的卡片无需重画。
+    var r = edgeRaster;
+    if (pendingRedraw !== null) return;
+    if (!fullOverview && (!r || !r.overview ||
+        !intersects(card.graphBounds, (-r.x - r.margin) / r.k, (-r.y - r.margin) / r.k,
+          (r.width - r.x + r.margin) / r.k, (r.height - r.y + r.margin) / r.k))) return;
+    function redraw() {
+      if (graphMoving) pendingRedraw = setTimeout(redraw, 160);
+      else invalidateOverview();
+    }
+    pendingRedraw = setTimeout(redraw, 250);
+  }
+  var edgeRaster = null, fullOverview = null;
   var viewFrame = null;
   var graphMoving = false;
   var graphMotionTimer = null;
@@ -156,6 +195,7 @@
         selector.disabled = !state.vis.length || !Array.from(selector.options).some(function (option) {
           return !option.disabled && option.value !== 'default';
         });
+        state.search = null;
         return rebuildLayout();
       });
   }
@@ -169,7 +209,8 @@
   }
 
   async function rebuildLayout(reset) {
-    var run = ++layoutRun;
+    stopLayout();
+    var run = layoutRun;
     var g = state.graph;
     var orRoles = g.orEdgeRoles || {};
     state.displayDepth = g.displayDepth;
@@ -183,9 +224,12 @@
       state.cardEdges.push({ edge: e, from: from, to: to, orRole: orRole,
         styleKind: orRole === 'other' ? 'switchOr' : e.kind });
     });
-    var result;
-    if (state.vis.length > 2000 && typeof Worker === 'function') {
-      try { result = await backgroundLayout(); }
+    var result, job;
+    if (state.vis.length > 2000 && typeof Worker === 'function') job = backgroundLayout();
+    // 启动布局计算后，主线程利用等候时间建立一次搜索索引。
+    if (!state.search) state.search = buildSearchIndex(state.nodes, state.edges);
+    if (job) {
+      try { result = await job; }
       catch (err) { console.warn('后台布局失败，回退到页面布局', err); }
       if (run !== layoutRun) return;
     }
@@ -196,8 +240,7 @@
     state.layoutVersion = computeLayoutVersion();
     buildEdgeSettings();
     $('#resetpos').disabled = !state.vis.length;
-    await render(run);
-    if (run !== layoutRun) return;
+    render();
     applyFilter();
     if (reset) fit();
     else restoreView();
@@ -1187,8 +1230,8 @@
   function renderEdges() {
     edgeLayer.replaceChildren();
     graphEdges = [];
-    edgeRaster = null;
-    state.edgeEls = {};
+    edgeRaster = fullOverview = null;
+    state.incidentEdges = {};
     var onlyShallow = edgeSettings.types.switchOr.pattern === 'hidden';
     var pairs = new Map();
     state.cardEdges.forEach(function (link) {
@@ -1201,27 +1244,30 @@
     });
     pairs.forEach(function (link) {
       var e = link.edge, a = link.from, b = link.to;
-      var path = el('path');
       var style = edgeSettings.types[link.styleKind] || defaultEdgeStyle(link.styleKind);
-      path.setAttribute('class', 'edge ' + e.kind);
-      path.setAttribute('stroke', style.color);
-      path.setAttribute('stroke-width', style.width);
-      path.setAttribute('stroke-dasharray', EDGE_PATTERNS[style.pattern].join(' ') || 'none');
-      path.edgeStyle = style;
-      positionEdge(path, a, b);
-      path.dataset.from = a.id;
-      path.dataset.to = b.id;
-      path.dataset.edgeType = link.styleKind;
-      if (e.label) {
-        var t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-        t.textContent = e.label;
-        path.appendChild(t);
+      var edge = { from: a, to: b, style: style, element: null };
+      if (!largeGraph) {
+        var path = edge.element = el('path');
+        path.setAttribute('class', 'edge ' + e.kind);
+        path.setAttribute('stroke', style.color);
+        path.setAttribute('stroke-width', style.width);
+        path.setAttribute('stroke-dasharray', EDGE_PATTERNS[style.pattern].join(' ') || 'none');
+        path.dataset.from = a.id;
+        path.dataset.to = b.id;
+        path.dataset.edgeType = link.styleKind;
+        if (e.label) {
+          var t = el('title');
+          t.textContent = e.label;
+          path.appendChild(t);
+        }
+        edgeLayer.appendChild(path);
       }
-      (state.edgeEls[a.id] || (state.edgeEls[a.id] = [])).push(path);
-      (state.edgeEls[b.id] || (state.edgeEls[b.id] = [])).push(path);
-      if (!largeGraph) edgeLayer.appendChild(path);
-      graphEdges.push(path);
+      positionEdge(edge);
+      (state.incidentEdges[a.id] || (state.incidentEdges[a.id] = [])).push(edge);
+      (state.incidentEdges[b.id] || (state.incidentEdges[b.id] = [])).push(edge);
+      graphEdges.push(edge);
     });
+    edgeIndex = spatialIndex(graphEdges);
     $('#meta').textContent = state.nodes.length
       ? (state.graph.game.title || '') + ' · ' + state.nodes.length + ' 个可播节点 · 图上 ' +
         state.vis.length + ' 张卡 / ' + graphEdges.length + ' 条边'
@@ -1229,14 +1275,14 @@
     scheduleGraphFrame();
   }
 
-  async function render(run) {
+  function render() {
     root.innerHTML = '';
     graphCards = [];
     clearTimeout(graphMotionTimer);
     graphMoving = false;
     minViewScale = 0.08;
     largeGraph = state.vis.length > 2000 && !!edgeContext && typeof Path2D === 'function';
-    mountedCards.clear();
+    mountedCards.forEach(unmountCard);
     cardById.clear();
     cardLayer = el('g');
     root.appendChild(edgeLayer);
@@ -1247,144 +1293,154 @@
       if (!link.edge.weak && link.edge.kind !== 'order') hasPredecessor.add(link.to.id);
     });
 
-    function createCard(n) {
-      var g = el('g');
-      var isEntry = !hasPredecessor.has(n.id);
-      g.setAttribute('class', 'node ' + (n.kind === 'scene' ? 'scene' : 'talk'));
-      g.classList.toggle('entry-node', isEntry);
-      g.classList.toggle('sel', g.selected = state.selectedCards.has(n.id));
-      g.classList.toggle('pending', g.pending = state.pendingCards.has(n.id));
-      positionCard(g, n);
-      g.dataset.id = n.id;
-
-      var r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
-      r.setAttribute('width', NW);
-      r.setAttribute('height', nh(n));
-      r.setAttribute('rx', 9);
-      g.appendChild(r);
-
-      if (isEntry) {
-        var marker = el('circle');
-        marker.setAttribute('class', 'entry-marker');
-        marker.setAttribute('cx', NW / 2);
-        marker.setAttribute('cy', nh(n) + ENTRY_MARKER_OFFSET);
-        marker.setAttribute('r', ENTRY_MARKER_RADIUS);
-        g.appendChild(marker);
-      }
-
-      var grp = state.groups[n.id];
-      function details() {
-        var t1 = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        t1.setAttribute('x', 9);
-        t1.setAttribute('y', 18);
-        t1.textContent = cut(n.title, grp ? 14 : 18) + (grp ? ' ×' + grp.ids.length : '');
-        g.appendChild(t1);
-
-        var t2 = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        t2.setAttribute('x', 9);
-        t2.setAttribute('y', 34);
-        t2.setAttribute('class', 'idx');
-        t2.textContent = cut(n.firstText || '', 20);
-        g.appendChild(t2);
-
-        if (n.cgs && n.cgs.length) {
-          var t3 = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-          t3.setAttribute('x', 9);
-          t3.setAttribute('y', 47);
-          t3.setAttribute('class', 'cg');
-          t3.textContent = 'CG ' + cut(n.cgs[0], 16);
-          g.appendChild(t3);
-        }
-
-        // 选项卡片可能横向紧贴，ID 放在上方。
-        var tid = el('text');
-        var choice = n.source && n.source.choiceParent;
-        tid.setAttribute('x', choice ? 4 : NW + 7);
-        tid.setAttribute('y', choice ? -5 : nh(n) / 2 + 3);
-        tid.setAttribute('class', 'nid');
-        tid.textContent = n.id;
-        g.appendChild(tid);
-
-        if (grp) {
-          // 同内容的多个位置：卡下方下拉选具体哪一处
-          var fo = document.createElementNS('http://www.w3.org/2000/svg', 'foreignObject');
-          fo.setAttribute('x', 6);
-          fo.setAttribute('y', NH + 1);
-          fo.setAttribute('width', NW - 12);
-          fo.setAttribute('height', 22);
-          var sel = document.createElementNS('http://www.w3.org/1999/xhtml', 'select');
-          sel.setAttribute('class', 'gsel');
-          var mods = {};
-          grp.ids.forEach(function (id) {
-            var s2 = (state.byId[id] || {}).source || {};
-            mods[s2.map || 0] = 1;
-          });
-          var multiMap = Object.keys(mods).length > 1;
-          grp.ids.forEach(function (id) {
-            var m = state.byId[id] || {};
-            var s = m.source || {};
-            var o = document.createElementNS('http://www.w3.org/1999/xhtml', 'option');
-            o.value = id;
-            o.textContent = (multiMap ? 'm' + (s.map | 0) + ' ' : '') + 'ev' + s.event +
-              ' (' + (s.evx | 0) + ',' + (s.evy | 0) + ')';
-            if (id === grp.sel) o.selected = true;
-            sel.appendChild(o);
-          });
-          grp.picker = sel;
-          sel.addEventListener('change', function (ev) {
-            ev.stopPropagation();
-            syncLocation(this.value);
-            var active = state.byId[state.sel];
-            if (active && n.source.hasChoices && state.repOf[active.unit] === n.unit) {
-              select(state.groups[state.repOf[active.id]].sel);
-            }
-          });
-          ['mousedown', 'click', 'pointerdown'].forEach(function (k) {
-            sel.addEventListener(k, function (ev) { ev.stopPropagation(); });
-          });
-          fo.appendChild(sel);
-          g.appendChild(fo);
-        }
-
-        var title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-        title.textContent = n.title + '\n' + (n.firstText || '') +
-          (grp ? '\n（同一场景 ' + grp.ids.length + ' 处，下拉选位置）' : '') +
-          (isEntry ? '\n独立入口（无前驱）' : '');
-        g.appendChild(title);
-
-      }
-      if (state.vis.length > 2000) g.loadDetails = details;
-      else details();
-
-      g.addEventListener('click', function (ev) {
-        ev.stopPropagation();
-        if (ev.ctrlKey || suppressCardClick) return;
-        if (g.dataset.dragged === '1') { g.dataset.dragged = ''; return; }
-        select(grp ? grp.sel : n.id);
-      });
-      g.addEventListener('mousedown', function (ev) {
-        if (ev.button !== 0 || ev.ctrlKey) return;
-        ev.stopPropagation();
-        suppressCardClick = false;
-        startNodeDrag(n, ev, g);
-      });
-      if (!largeGraph) cardLayer.appendChild(g);
-      cardById.set(n.id, g);
-      g.cardHeight = nh(n);
-      g.scene = n.kind === 'scene';
-      g.entry = isEntry;
-      graphCards.push(g);
-    }
-    var batch = state.vis.length > 2000 ? 750 : state.vis.length;
-    for (var i = 0; i < state.vis.length; i += batch) {
-      if (i) {
-        await new Promise(function (resolve) { setTimeout(resolve, 0); });
-        if (run !== layoutRun) return;
-      }
-      state.vis.slice(i, i + batch).forEach(createCard);
-    }
+    state.vis.forEach(function (n, order) {
+      var card = { id: n.id, node: n, order: order, cardHeight: nh(n), scene: n.kind === 'scene',
+        entry: !hasPredecessor.has(n.id), selected: state.selectedCards.has(n.id),
+        pending: state.pendingCards.has(n.id), dimmed: false, element: null };
+      positionCard(card);
+      cardById.set(n.id, card);
+      graphCards.push(card);
+      if (!largeGraph) mountCard(card);
+    });
+    cardIndex = spatialIndex(graphCards);
     edgeRaster = null;
     scheduleGraphFrame();
+  }
+
+  function mountCard(card) {
+    var n = card.node;
+    var g = el('g');
+    var isEntry = card.entry;
+    g.setAttribute('class', 'node ' + (n.kind === 'scene' ? 'scene' : 'talk'));
+    g.classList.toggle('entry-node', isEntry);
+    g.classList.toggle('sel', card.selected);
+    g.classList.toggle('pending', card.pending);
+    g.classList.toggle('dim', card.dimmed);
+    g.setAttribute('transform', 'translate(' + card.graphBounds[0] + ',' + card.top + ')');
+    g.dataset.id = n.id;
+
+    var r = el('rect');
+    r.setAttribute('width', NW);
+    r.setAttribute('height', nh(n));
+    r.setAttribute('rx', 9);
+    g.appendChild(r);
+
+    if (isEntry) {
+      var marker = el('circle');
+      marker.setAttribute('class', 'entry-marker');
+      marker.setAttribute('cx', NW / 2);
+      marker.setAttribute('cy', nh(n) + ENTRY_MARKER_OFFSET);
+      marker.setAttribute('r', ENTRY_MARKER_RADIUS);
+      g.appendChild(marker);
+    }
+
+    var grp = state.groups[n.id];
+    function details() {
+      var t1 = el('text');
+      t1.setAttribute('x', 9);
+      t1.setAttribute('y', 18);
+      t1.textContent = cut(n.title, grp ? 14 : 18) + (grp ? ' ×' + grp.ids.length : '');
+      g.appendChild(t1);
+
+      var t2 = el('text');
+      t2.setAttribute('x', 9);
+      t2.setAttribute('y', 34);
+      t2.setAttribute('class', 'idx');
+      t2.textContent = cut(n.firstText || '', 20);
+      g.appendChild(t2);
+
+      if (n.cgs && n.cgs.length) {
+        var t3 = el('text');
+        t3.setAttribute('x', 9);
+        t3.setAttribute('y', 47);
+        t3.setAttribute('class', 'cg');
+        t3.textContent = 'CG ' + cut(n.cgs[0], 16);
+        g.appendChild(t3);
+      }
+
+      // 选项卡片可能横向紧贴，ID 放在上方。
+      var tid = el('text');
+      var choice = n.source && n.source.choiceParent;
+      tid.setAttribute('x', choice ? 4 : NW + 7);
+      tid.setAttribute('y', choice ? -5 : nh(n) / 2 + 3);
+      tid.setAttribute('class', 'nid');
+      tid.textContent = n.id;
+      g.appendChild(tid);
+
+      if (grp) {
+        // 同内容的多个位置：卡下方下拉选具体哪一处
+        var fo = el('foreignObject');
+        fo.setAttribute('x', 6);
+        fo.setAttribute('y', NH + 1);
+        fo.setAttribute('width', NW - 12);
+        fo.setAttribute('height', 22);
+        var sel = document.createElementNS('http://www.w3.org/1999/xhtml', 'select');
+        sel.setAttribute('class', 'gsel');
+        var mods = {};
+        grp.ids.forEach(function (id) {
+          var s2 = (state.byId[id] || {}).source || {};
+          mods[s2.map || 0] = 1;
+        });
+        var multiMap = Object.keys(mods).length > 1;
+        grp.ids.forEach(function (id) {
+          var m = state.byId[id] || {};
+          var s = m.source || {};
+          var o = document.createElementNS('http://www.w3.org/1999/xhtml', 'option');
+          o.value = id;
+          o.textContent = (multiMap ? 'm' + (s.map | 0) + ' ' : '') + 'ev' + s.event +
+            ' (' + (s.evx | 0) + ',' + (s.evy | 0) + ')';
+          if (id === grp.sel) o.selected = true;
+          sel.appendChild(o);
+        });
+        grp.picker = sel;
+        sel.addEventListener('change', function (ev) {
+          ev.stopPropagation();
+          syncLocation(this.value);
+          var active = state.byId[state.sel];
+          if (active && n.source.hasChoices && state.repOf[active.unit] === n.unit) {
+            select(state.groups[state.repOf[active.id]].sel);
+          }
+        });
+        ['mousedown', 'click', 'pointerdown'].forEach(function (k) {
+          sel.addEventListener(k, function (ev) { ev.stopPropagation(); });
+        });
+        fo.appendChild(sel);
+        g.appendChild(fo);
+      }
+
+      var title = el('title');
+      title.textContent = n.title + '\n' + (n.firstText || '') +
+        (grp ? '\n（同一场景 ' + grp.ids.length + ' 处，下拉选位置）' : '') +
+        (isEntry ? '\n独立入口（无前驱）' : '');
+      g.appendChild(title);
+    }
+    if (largeGraph && !showCardDetails()) g.loadDetails = details;
+    else details();
+
+    g.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      if (ev.ctrlKey || suppressCardClick) return;
+      if (card.dragged) return;
+      select(grp ? grp.sel : n.id);
+    });
+    g.addEventListener('mousedown', function (ev) {
+      if (ev.button !== 0 || ev.ctrlKey) return;
+      ev.stopPropagation();
+      suppressCardClick = false;
+      startNodeDrag(card, ev);
+    });
+    card.element = g;
+    cardLayer.appendChild(g);
+    mountedCards.add(card);
+  }
+
+  function unmountCard(card) {
+    if (!card.element) return;
+    var group = state.groups[card.id];
+    if (group) group.picker = null;
+    card.element.remove();
+    card.element = null;
+    mountedCards.delete(card);
   }
 
   // 卡片高度：带下拉的合并卡高一点
@@ -1392,30 +1448,38 @@
     return state.groups[n.id] ? NH + 26 : NH;
   }
 
-  function positionCard(g, n) {
+  function positionCard(card) {
+    var n = card.node;
     var left = sx(n) - NW / 2;
-    var height = nh(n);
-    var top = sy(n) - height / 2;
-    g.setAttribute('transform', 'translate(' + left + ',' + top + ')');
-    // 视口裁剪包含右侧节点 ID 和下方入口标记。
-    var marker = g.classList.contains('entry-node') ? ENTRY_MARKER_OFFSET + ENTRY_MARKER_RADIUS + 1 : 0;
-    g.graphBounds = [left, top, left + NW + 7 + n.id.length * 9, top + height + marker];
+    var top = card.top = sy(n) - card.cardHeight / 2;
+    if (card.element) card.element.setAttribute('transform', 'translate(' + left + ',' + top + ')');
+    // 视口裁剪包含节点 ID 和下方入口标记，点击和框选只判断卡片本体。
+    var marker = card.entry ? ENTRY_MARKER_OFFSET + ENTRY_MARKER_RADIUS + 1 : 0;
+    var choice = n.source && n.source.choiceParent;
+    var right = left + (choice ? Math.max(NW, 4 + n.id.length * 9) : NW + 7 + n.id.length * 9);
+    card.graphBounds = [left, top - (choice ? 16 : 0), right, top + card.cardHeight + marker];
   }
 
-  function positionEdge(path, a, b) {
+  function positionEdge(edge) {
+    var a = edge.from, b = edge.to;
     var x1 = sx(a), y1 = sy(a) - nh(a) / 2;
     var x2 = sx(b), y2 = sy(b) + nh(b) / 2;
     var straight = Math.abs(x1 - x2) < 2;
     var polyline = edgeSettings.shape === 'polyline';
     var bend = straight || polyline ? 0 : (Math.abs(y2 - y1) || 1) * 0.55;
-    var start = 'M' + x1 + ',' + y1;
-    var end = x2 + ',' + y2;
-    path.setAttribute('d', straight ? start + ' L' + end :
-      polyline ? start + ' V' + ((y1 + y2) / 2) + ' H' + x2 + ' V' + y2 :
-      start + ' C' + x1 + ',' + (y1 - bend) + ' ' + x2 + ',' + (y2 + bend) + ' ' + end);
-    path.canvasPath = null;
+    edge.x1 = x1; edge.y1 = y1;
+    edge.x2 = x2; edge.y2 = y2;
+    edge.bend = bend;
+    edge.mid = !straight && polyline ? (y1 + y2) / 2 : null;
+    if (edge.element) {
+      var start = 'M' + x1 + ',' + y1;
+      var end = x2 + ',' + y2;
+      edge.element.setAttribute('d', straight ? start + ' L' + end :
+        polyline ? start + ' V' + edge.mid + ' H' + x2 + ' V' + y2 :
+        start + ' C' + x1 + ',' + (y1 - bend) + ' ' + x2 + ',' + (y2 + bend) + ' ' + end);
+    }
     // 使用控制点包围盒，保留端点在屏幕外但穿过视口的连线。
-    path.graphBounds = [Math.min(x1, x2), Math.min(y1 - bend, y2),
+    edge.graphBounds = [Math.min(x1, x2), Math.min(y1 - bend, y2),
       Math.max(x1, x2), Math.max(y1, y2 + bend)];
   }
 
@@ -1435,11 +1499,54 @@
   function layoutStorageId() { return LAYOUTS[state.layoutMode].storageId; }
   function posKey() { return 'stage.pos.' + layoutStorageId() + '.' + (state.gameId || 'x'); }
 
+  var positionWrites = new Map(), unsavedPositions = new Set();
+  function writePositions(mode, snapshot, delta) {
+    var key = posKey(), gameId = state.gameId, graph = state.graph;
+    // 同一布局串行提交，避免连续拖动或重置时后发先至。不同布局互不等待。
+    var body = JSON.stringify({ gameId: gameId, mode: mode, snapshot: delta ? undefined : snapshot, delta: delta });
+    var previous = positionWrites.get(key) || Promise.resolve();
+    var write = previous.then(function () {
+      if (delta && unsavedPositions.has(key)) {
+        // 上一次写入失败后，用最后一次操作的完整状态恢复，不依赖缺失的增量。
+        if (graph.savedPositions[mode] !== snapshot) return;
+        body = JSON.stringify({ gameId: gameId, mode: mode, snapshot: snapshot });
+      }
+      return fetch('/api/positions', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body
+      }).then(function (r) { return r.json(); }).then(function (result) {
+        if (!result.ok) throw new Error('保存失败');
+        unsavedPositions.delete(key);
+      });
+    }).catch(function () {
+      unsavedPositions.add(key);
+      if (state.gameId === gameId && positionWrites.get(key) === write) {
+        toast('布局未能写入游戏目录');
+      }
+    });
+    positionWrites.set(key, write);
+    write.then(function () { if (positionWrites.get(key) === write) positionWrites.delete(key); });
+  }
+
   function restorePositions() {
-    var local;
-    try { local = JSON.parse(localStorage.getItem(posKey())); } catch (e) {}
-    var saved = (state.graph.savedPositions || {})[state.layoutMode];
-    if (local && (!saved || local.time > saved.time)) saved = local;
+    var local, changes;
+    try {
+      local = JSON.parse(localStorage.getItem(posKey()));
+      changes = JSON.parse(localStorage.getItem(posKey() + '.delta'));
+    } catch (e) {}
+    state.positionChanges = null;
+    state.positionNeedsSync = false;
+    if (local && local.base && changes && changes.baseTime === local.time && changes.time > local.time) {
+      local = { base: local.base, time: changes.time, moved: Object.assign({}, local.moved, changes.moved) };
+    } else changes = null;
+    var all = state.graph.savedPositions || (state.graph.savedPositions = {});
+    var saved = all[state.layoutMode];
+    if (local && (!saved || local.time > saved.time)) {
+      state.positionNeedsSync = true;
+      saved = all[state.layoutMode] = local;
+    }
+    if (local && local.base && local.time === saved.time) {
+      state.positionChanges = changes || { baseTime: local.time, moved: {} };
+    }
     if (!saved) return;
     if (!saved.time) {
       // 旧版只有偏移量。首次读取后固定当前底图。
@@ -1461,12 +1568,19 @@
     if (added) saveMoved();
   }
 
-  function saveMoved(reset) {
+  function saveMoved(reset, cards) {
     var all = state.graph.savedPositions || (state.graph.savedPositions = {});
-    var mode = state.layoutMode;
+    var mode = state.layoutMode, previous = all[mode] || {};
     // 重置也保留时间戳，防止较早的拖动请求晚到后恢复旧坐标。
-    var snapshot = { time: Math.max(Date.now(), ((all[mode] || {}).time || 0) + 1) };
-    if (!reset) {
+    var snapshot = { time: Math.max(Date.now(), (previous.time || 0) + 1) };
+    var delta;
+    if (!reset && cards && previous.base) {
+      var moved = {};
+      cards.forEach(function (card) { moved[card.id] = state.moved[card.id]; });
+      snapshot.base = previous.base;
+      snapshot.moved = Object.assign(previous.moved || {}, moved);
+      if (!state.positionNeedsSync) delta = { previous: previous.time, time: snapshot.time, moved: moved };
+    } else if (!reset) {
       snapshot.base = {};
       snapshot.moved = Object.assign({}, state.moved);
       state.cardPositions.forEach(function (pos, id) {
@@ -1474,28 +1588,37 @@
       });
     }
     all[mode] = snapshot;
-    try { localStorage.setItem(posKey(), JSON.stringify(snapshot)); } catch (e) {}
-    fetch('/api/positions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ gameId: state.gameId, mode: mode, snapshot: snapshot })
-    }).then(function (r) { return r.json(); }).then(function (result) {
-      if (!result.ok) toast('布局未能写入游戏目录');
-    }).catch(function () { toast('布局未能写入游戏目录'); });
+    state.positionNeedsSync = false;
+    try {
+      var changes = state.positionChanges;
+      if (delta && changes) {
+        changes.time = snapshot.time;
+        Object.assign(changes.moved, delta.moved);
+        localStorage.setItem(posKey() + '.delta', JSON.stringify(changes));
+      } else {
+        localStorage.setItem(posKey(), JSON.stringify(snapshot));
+        state.positionChanges = reset ? null : { baseTime: snapshot.time, moved: {} };
+        localStorage.removeItem(posKey() + '.delta');
+      }
+    } catch (e) { state.positionChanges = null; }
+    writePositions(mode, snapshot, delta);
   }
 
-  function startNodeDrag(n, ev, g, overview) {
+  function startNodeDrag(card, ev, overview) {
+    if (cancelLayout || state.busy) return;
+    var n = card.node, run = layoutRun;
     var startX = ev.clientX, startY = ev.clientY;
     var group = state.selectedCards.has(n.id) && state.selectedCards.size > 1;
-    var cards = group ? graphCards.filter(function (card) { return state.selectedCards.has(card.dataset.id); }) : [g];
+    var cards = group ? Array.from(state.selectedCards, function (id) { return cardById.get(id); }).filter(Boolean) : [card];
     var edges = new Set();
     var positions = cards.map(function (card) {
-      var node = state.byId[card.dataset.id];
-      (state.edgeEls[node.id] || []).forEach(function (path) { edges.add(path); });
+      var node = card.node;
+      (state.incidentEdges[node.id] || []).forEach(function (edge) { edges.add(edge); });
       return { card: card, node: node, base: movedOf(node) || [0, 0] };
     });
     var moved = false;
     function onMove(e2) {
-      if (!(e2.buttons & 1)) return onEnd(e2);
+      if (!(e2.buttons & 1) || run !== layoutRun) return onEnd(e2);
       var dx = e2.clientX - startX, dy = e2.clientY - startY;
       if (!moved && Math.max(Math.abs(dx), Math.abs(dy)) < DRAG_THRESHOLD) return;
       moved = true;
@@ -1504,13 +1627,14 @@
       state.moved = state.moved || {};
       positions.forEach(function (item) {
         state.moved[item.node.id] = [item.base[0] + dx, item.base[1] + dy];
-        positionCard(item.card, item.node);
+        positionCard(item.card);
+        cardIndex.update(item.card);
       });
-      edges.forEach(function (p) {
-        var a = state.byId[p.dataset.from], b = state.byId[p.dataset.to];
-        if (a && b) positionEdge(p, a, b);
+      edges.forEach(function (edge) {
+        positionEdge(edge);
+        edgeIndex.update(edge);
       });
-      edgeRaster = null;
+      edgeRaster = fullOverview = null;
       markGraphMotion();
       scheduleGraphFrame();
     }
@@ -1520,10 +1644,11 @@
       window.removeEventListener('mouseup', onEnd);
       window.removeEventListener('blur', onEnd);
       document.body.classList.remove('graph-dragging');
+      if (run !== layoutRun) return;
       if (moved) {
-        g.dataset.dragged = '1';
-        saveMoved();
-        setTimeout(function () { g.dataset.dragged = ''; }, 0);
+        card.dragged = true;
+        saveMoved(false, cards);
+        setTimeout(function () { card.dragged = false; }, 0);
       } else if (overview && e.type === 'mouseup') {
         var group = state.groups[n.id];
         select(group ? group.sel : n.id);
@@ -1547,6 +1672,69 @@
   // ------------------------------------------------------------ 视图
   function intersects(bounds, left, top, right, bottom) {
     return bounds[2] >= left && bounds[0] <= right && bounds[3] >= top && bounds[1] <= bottom;
+  }
+
+  // 按包围盒大小分层，每个对象只放进中心点所在的一个格子。
+  // 长边用更大的格子，查询时每层多找半格，能命中两端都在屏外的线。
+  function spatialIndex(items) {
+    var levels = new Map();
+    var bounds = [Infinity, Infinity, -Infinity, -Infinity];
+    function update(item) {
+      var b = item.graphBounds;
+      bounds[0] = Math.min(bounds[0], b[0]);
+      bounds[1] = Math.min(bounds[1], b[1]);
+      bounds[2] = Math.max(bounds[2], b[2]);
+      bounds[3] = Math.max(bounds[3], b[3]);
+      var size = 512, span = Math.max(b[2] - b[0], b[3] - b[1]);
+      while (size < span) size *= 2;
+      var x = Math.floor((b[0] + b[2]) / (2 * size));
+      var y = Math.floor((b[1] + b[3]) / (2 * size));
+      var old = item.cell;
+      if (old) {
+        if (old.x === x && old.y === y && old.size === size) return;
+        old.members.delete(item);
+        if (!old.members.size) {
+          old.row.delete(old.x);
+          if (!old.row.size) levels.get(old.size).delete(old.y);
+        }
+      }
+      var rows = levels.get(size);
+      if (!rows) levels.set(size, rows = new Map());
+      var row = rows.get(y);
+      if (!row) rows.set(y, row = new Map());
+      var cell = row.get(x);
+      if (!cell) row.set(x, cell = { x: x, y: y, size: size, row: row, members: new Set() });
+      cell.members.add(item);
+      item.cell = cell;
+    }
+    function range(map, min, max, visit) {
+      // 极小缩放或相隔很远的两个节点之间可能有大量空格。
+      if (max - min >= map.size || !Number.isSafeInteger(min) || !Number.isSafeInteger(max)) {
+        map.forEach(function (v, k) { if (k >= min && k <= max) visit(v); });
+      } else {
+        for (var i = min; i <= max; i++) {
+          var value = map.get(i);
+          if (value) visit(value);
+        }
+      }
+    }
+    function query(left, top, right, bottom) {
+      if (left <= bounds[0] && top <= bounds[1] && right >= bounds[2] && bottom >= bounds[3]) return items;
+      var hits = [];
+      levels.forEach(function (rows, size) {
+        var x1 = Math.floor(left / size - 0.5), x2 = Math.floor(right / size + 0.5);
+        range(rows, Math.floor(top / size - 0.5), Math.floor(bottom / size + 0.5), function (row) {
+          range(row, x1, x2, function (cell) {
+            cell.members.forEach(function (item) {
+              if (intersects(item.graphBounds, left, top, right, bottom)) hits.push(item);
+            });
+          });
+        });
+      });
+      return hits;
+    }
+    items.forEach(update);
+    return { query: query, update: update };
   }
 
   function renderEdgeRaster(width, height, view, margin, ratio) {
@@ -1577,47 +1765,60 @@
       batch.path = new Path2D();
       batch.count = 0;
     }
-    graphEdges.forEach(function (path) {
-      if (!intersects(path.graphBounds, left, top, right, bottom)) return;
-      var style = path.edgeStyle;
-      if (!path.canvasPath) path.canvasPath = new Path2D(path.getAttribute('d'));
+    var edges = edgeIndex.query(left, top, right, bottom);
+    edges.forEach(function (edge) {
+      var style = edge.style;
       var batch = strokes.get(style);
       if (!batch) strokes.set(style, batch = { path: new Path2D(), count: 0 });
-      batch.path.addPath(path.canvasPath);
+      var path = batch.path;
+      path.moveTo(edge.x1, edge.y1);
+      if (edge.bend) {
+        path.bezierCurveTo(edge.x1, edge.y1 - edge.bend, edge.x2, edge.y2 + edge.bend, edge.x2, edge.y2);
+      } else {
+        if (edge.mid !== null) {
+          path.lineTo(edge.x1, edge.mid);
+          path.lineTo(edge.x2, edge.mid);
+        }
+        path.lineTo(edge.x2, edge.y2);
+      }
       if (++batch.count === 256) flush(batch, style);
     });
     strokes.forEach(flush);
     if (largeGraph && view.k < OVERVIEW_SCALE) {
       edgeContext.setLineDash([]);
-      graphCards.forEach(function (g) {
-        var b = g.graphBounds;
-        if (!intersects(b, left, top, right, bottom)) return;
+      var visible = cardIndex.query(left, top, right, bottom);
+      if (visible !== graphCards) visible.sort(function (a, b) { return a.order - b.order; });
+      visible.forEach(function (g) {
+        var x = g.graphBounds[0], y = g.top;
         edgeContext.globalAlpha = g.dimmed ? 0.22 : g.pending ? 0.28 : 1;
         edgeContext.fillStyle = g.scene ? '#2a1f16' : '#191d27';
-        edgeContext.fillRect(b[0], b[1], NW, g.cardHeight);
+        edgeContext.fillRect(x, y, NW, g.cardHeight);
         edgeContext.strokeStyle = g.selected ? '#5b9cf8' : g.scene ? '#6b4a2a' : '#2f3647';
         edgeContext.lineWidth = Math.max(1.4, (g.selected ? 1.5 : 0.5) / view.k);
-        edgeContext.strokeRect(b[0], b[1], NW, g.cardHeight);
+        edgeContext.strokeRect(x, y, NW, g.cardHeight);
         if (g.entry && view.k > 0.08) {
           edgeContext.beginPath();
-          edgeContext.arc(b[0] + NW / 2, b[1] + g.cardHeight + ENTRY_MARKER_OFFSET, ENTRY_MARKER_RADIUS, 0, Math.PI * 2);
+          edgeContext.arc(x + NW / 2, y + g.cardHeight + ENTRY_MARKER_OFFSET, ENTRY_MARKER_RADIUS, 0, Math.PI * 2);
           edgeContext.strokeStyle = '#9aa9c0';
           edgeContext.stroke();
         }
       });
       edgeContext.globalAlpha = 1;
+      return visible === graphCards && edges === graphEdges;
     }
+    return false;
   }
 
   function overviewCard(e) {
     if (!largeGraph || state.view.k >= OVERVIEW_SCALE) return null;
     var r = graphwrap.getBoundingClientRect(), v = state.view;
     var x = (e.clientX - r.left - v.x) / v.k, y = (e.clientY - r.top - v.y) / v.k;
-    for (var i = graphCards.length - 1; i >= 0; i--) {
-      var g = graphCards[i], b = g.graphBounds;
-      if (x >= b[0] && x <= b[0] + NW && y >= b[1] && y <= b[1] + g.cardHeight) return g;
-    }
-    return null;
+    var hit = null;
+    cardIndex.query(x, y, x, y).forEach(function (card) {
+      if (x <= card.graphBounds[0] + NW && y >= card.top && y <= card.top + card.cardHeight &&
+          (!hit || hit.order < card.order)) hit = card;
+    });
+    return hit;
   }
 
   function drawMovingEdges(width, height, view) {
@@ -1625,18 +1826,51 @@
     var margin = 192;
     var ratio = Math.min(window.devicePixelRatio || 1, 2);
     var overview = largeGraph && view.k < OVERVIEW_SCALE;
+    // 全图缩到每张卡只有几个像素时，连续滚轮操作复用整张底图。
+    // 只有确实容纳了所有卡和边的图才可越过缓存边界平移，停下后按实际倍率重画。
+    if (fullOverview && (fullOverview.width !== width || fullOverview.height !== height ||
+        fullOverview.ratio !== ratio)) fullOverview = null;
+    if (overview && fullOverview) {
+      var zoom = view.k / fullOverview.k;
+      if ((graphMoving && view.k < 0.05 && zoom <= 6) || Math.abs(zoom - 1) < 0.001) {
+        if (edgeRaster !== fullOverview) {
+          edgeContext.setTransform(1, 0, 0, 1, 0, 0);
+          edgeContext.clearRect(0, 0, edgeCanvas.width, edgeCanvas.height);
+          edgeContext.drawImage(fullOverview.image, 0, 0);
+          edgeRaster = fullOverview;
+        }
+        transformRaster(view);
+        return;
+      }
+    }
+    if (fullOverview && edgeRaster === fullOverview && !fullOverview.image) {
+      // 延迟到第一次离开全图时才复制，并限制高分屏的缓存占用。
+      if (edgeCanvas.width * edgeCanvas.height <= 8 * 1024 * 1024) {
+        var copy = document.createElement('canvas');
+        copy.width = edgeCanvas.width;
+        copy.height = edgeCanvas.height;
+        copy.getContext('2d').drawImage(edgeCanvas, 0, 0);
+        fullOverview.image = copy;
+      } else fullOverview = null;
+    }
     if (edgeRaster && edgeRaster.overview !== overview) edgeRaster = null;
     var scale = edgeRaster ? view.k / edgeRaster.k : 1;
     var x = edgeRaster ? view.x - (edgeRaster.x + margin) * scale : 0;
     var y = edgeRaster ? view.y - (edgeRaster.y + margin) * scale : 0;
     if (!edgeRaster || edgeRaster.width !== width || edgeRaster.height !== height || edgeRaster.ratio !== ratio ||
-        scale < 0.8 || scale > 1.4 || x > 0 || y > 0 ||
+        scale < 0.8 || scale > 1.4 || (overview && !graphMoving && Math.abs(scale - 1) > 0.01) || x > 0 || y > 0 ||
         x + (width + margin * 2) * scale < width || y + (height + margin * 2) * scale < height) {
-      renderEdgeRaster(width, height, view, margin, ratio);
-      edgeRaster = { overview: overview, x: view.x, y: view.y, k: view.k, width: width, height: height, ratio: ratio };
-      scale = 1;
-      x = y = -margin;
+      var full = renderEdgeRaster(width, height, view, margin, ratio);
+      edgeRaster = { overview: overview, x: view.x, y: view.y, k: view.k, width: width, height: height, ratio: ratio, margin: margin };
+      if (full) fullOverview = edgeRaster;
     }
+    transformRaster(view);
+  }
+
+  function transformRaster(view) {
+    var scale = view.k / edgeRaster.k;
+    var x = view.x - (edgeRaster.x + edgeRaster.margin) * scale;
+    var y = view.y - (edgeRaster.y + edgeRaster.margin) * scale;
     edgeCanvas.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + scale + ')';
   }
 
@@ -1653,42 +1887,46 @@
     var bottom = (height - view.y + padding) / view.k;
     var transform = 'translate(' + view.x + ',' + view.y + ') scale(' + view.k + ')';
     if (root.getAttribute('transform') !== transform) root.setAttribute('transform', transform);
-    root.classList.toggle('overview', view.k < 0.3);
+    var details = showCardDetails();
+    root.classList.toggle('overview', !details);
     root.classList.toggle('moving', !largeGraph && graphMoving);
     edgeCanvas.hidden = !largeGraph && !graphMoving;
-    function cull(element) {
-      var visible = intersects(element.graphBounds, left, top, right, bottom);
-      element.toggleAttribute('data-outside', !visible);
-      if (visible && view.k >= 0.3 && element.loadDetails) {
-        element.loadDetails();
-        element.loadDetails = null;
-      }
+    function cull(index, items) {
+      // 小图保留 SVG 的标题和交互，只切换进出视口的元素。
+      var before = index.visible || items;
+      var visible = index.query(left, top, right, bottom);
+      if (before === visible) return;
+      before.forEach(function (item) {
+        if (intersects(item.graphBounds, left, top, right, bottom)) return;
+        item.outside = true;
+        item.element.toggleAttribute('data-outside', true);
+      });
+      visible.forEach(function (item) {
+        if (!item.outside) return;
+        item.outside = false;
+        item.element.toggleAttribute('data-outside', false);
+      });
+      index.visible = visible;
     }
     if (largeGraph) {
       edgeCanvas.hidden = false;
       drawMovingEdges(width, height, view);
       var overview = view.k < OVERVIEW_SCALE;
-      mountedCards.forEach(function (g) {
-        if (overview || !intersects(g.graphBounds, left, top, right, bottom)) {
-          g.remove();
-          mountedCards.delete(g);
-        }
+      mountedCards.forEach(function (card) {
+        if (overview || !intersects(card.graphBounds, left, top, right, bottom)) unmountCard(card);
       });
-      if (!overview) graphCards.forEach(function (g) {
-        if (!intersects(g.graphBounds, left, top, right, bottom)) return;
-        if (!mountedCards.has(g)) {
-          cardLayer.appendChild(g);
-          mountedCards.add(g);
-        }
-        if (view.k >= 0.3 && g.loadDetails) {
+      if (!overview) cardIndex.query(left, top, right, bottom).forEach(function (card) {
+        if (!card.element) mountCard(card);
+        var g = card.element;
+        if (details && g.loadDetails) {
           g.loadDetails();
           g.loadDetails = null;
         }
       });
       return;
     }
-    graphCards.forEach(cull);
-    graphEdges.forEach(cull);
+    cull(cardIndex, graphCards);
+    cull(edgeIndex, graphEdges);
     if (graphMoving) drawMovingEdges(width, height, view);
   }
 
@@ -1731,6 +1969,7 @@
 
   function saveView() {
     clearTimeout(_viewTimer);
+    if (cancelLayout) return;
     var key = viewKey(), endpoint = viewEndpoint();
     var view = currentView();
     _viewTimer = setTimeout(function () {
@@ -1738,13 +1977,11 @@
       try { localStorage.setItem(key, JSON.stringify(view)); } catch (e) {}
       // 服务端也存一份：Electron 每次启动端口都不同，localStorage 是按 origin 分的，
       // 只靠本地存储，重启后位置就丢了。
-      try {
-        fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ view: view }),
-        });
-      } catch (e) {}
+      fetch(endpoint, {
+        method: 'POST', keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gameId: state.gameId, view: view }),
+      }).catch(function () {});
     }, 400);
   }
 
@@ -1824,17 +2061,17 @@
     var wrap = graphwrap;
     wrap.addEventListener('mousedown', function (e) {
       if (e.button !== 0) return;
-      document.body.classList.add('graph-dragging');
       var hit = overviewCard(e);
       if (hit && !e.ctrlKey) {
-        startNodeDrag(state.byId[hit.dataset.id], e, hit, true);
+        startNodeDrag(hit, e, true);
         return;
       }
+      document.body.classList.add('graph-dragging');
       if (e.ctrlKey) {
         e.preventDefault();
-        var card = hit || e.target.closest('.node');
+        var card = e.target.closest('.node');
         drag = { x: e.clientX, y: e.clientY, selection: new Set(state.selectedCards),
-          cardId: card && card.dataset.id, boxed: false };
+          cardId: hit ? hit.id : card && card.dataset.id, boxed: false };
         wrap.classList.add('selecting');
         return;
       }
@@ -1861,10 +2098,8 @@
       var selected = new Set(drag.selection);
       var x1 = (left - view.x) / view.k, y1 = (top - view.y) / view.k;
       var x2 = (right - view.x) / view.k, y2 = (bottom - view.y) / view.k;
-      graphCards.forEach(function (g) {
-        var id = g.dataset.id;
-        var x = g.graphBounds[0], y = g.graphBounds[1];
-        if (intersects([x, y, x + NW, y + nh(state.byId[id])], x1, y1, x2, y2)) selected.add(id);
+      if (cardIndex) cardIndex.query(x1, y1, x2, y2).forEach(function (card) {
+        if (card.graphBounds[0] + NW >= x1 && card.top <= y2 && card.top + card.cardHeight >= y1) selected.add(card.id);
       });
       setSelectedCards(selected);
     }
@@ -1929,8 +2164,15 @@
 
   // ------------------------------------------------------------ 选择
   function setSelectedCards(cards) {
+    function toggle(id, selected) {
+      var card = cardById.get(id);
+      if (!card) return;
+      card.selected = selected;
+      if (card.element) card.element.classList.toggle('sel', selected);
+    }
+    state.selectedCards.forEach(function (id) { if (!cards.has(id)) toggle(id, false); });
+    cards.forEach(function (id) { if (!state.selectedCards.has(id)) toggle(id, true); });
     state.selectedCards = cards;
-    graphCards.forEach(function (g) { g.classList.toggle('sel', g.selected = cards.has(g.dataset.id)); });
     invalidateOverview();
   }
 
@@ -2403,22 +2645,61 @@
   });
 
   // ------------------------------------------------------------ 过滤 / 搜索
-  function applyFilter() {
-    var q = state.query.toLowerCase();
-    var branchy = {};
-    state.edges.forEach(function (e) {
-      if (e.kind === 'branch' || e.kind === 'switch') branchy[e.from] = 1;
-    });
-    graphCards.forEach(function (g) {
-      var n = state.byId[g.dataset.id];
-      var ok = true;
-      if (state.filter === 'scene' && n.kind !== 'scene') ok = false;
-      if (state.filter === 'branch' && !branchy[n.id]) ok = false;
-      if (q) {
-        var hay = (n.title + ' ' + (n.lines || []).map(function (l) { return (l.t || []).join(''); }).join(' ')).toLowerCase();
-        if (hay.indexOf(q) < 0) ok = false;
+  function buildSearchIndex(nodes, edges) {
+    // 共享对白按文本编号。长事件往往有数百个选项节点复用完全相同的台词。
+    var lines = [], lineIds = new Map(), pooled = new WeakMap();
+    var bodies = [], bodyIds = new Map(), branches = new Set();
+    function lineId(line) {
+      var id = pooled.get(line);
+      if (id !== undefined) return id;
+      var text = (line.t || []).join('').toLowerCase();
+      if (!lineIds.has(text)) lineIds.set(text, lines.push(text) - 1);
+      id = lineIds.get(text);
+      pooled.set(line, id);
+      return id;
+    }
+    var rows = nodes.map(function (node) {
+      var ids = (node.lines || []).map(lineId), key = ids.join(',');
+      if (!bodyIds.has(key)) {
+        var text = ids.map(function (id) { return lines[id]; }).join(' ');
+        bodyIds.set(key, bodies.push(text) - 1);
       }
-      g.classList.toggle('dim', g.dimmed = !ok);
+      return { node: node, id: node.id.toLowerCase(), title: (node.title || '').toLowerCase(), body: bodyIds.get(key) };
+    });
+    edges.forEach(function (e) {
+      if (e.kind === 'branch' || e.kind === 'switch') branches.add(e.from);
+    });
+    return { rows: rows, bodies: bodies, branches: branches };
+  }
+
+  function searchNodes(index, q) {
+    if (index.query === q) return index.result;
+    var ids = new Set(), byId, byText;
+    var inBody = q && index.bodies.map(function (text) { return text.includes(q); });
+    var spans = q.includes(' ');
+    if (q) index.rows.forEach(function (row) {
+      var prefix = row.id.startsWith(q);
+      var text = inBody[row.body] || row.title.includes(q) ||
+        (spans && (row.title + ' ' + index.bodies[row.body].slice(0, q.length)).includes(q));
+      if (prefix && !byId) byId = row.node;
+      if (text && !byText) byText = row.node;
+      if (prefix || text) ids.add(row.node.rep || row.node.id);
+    });
+    index.query = q;
+    index.result = { ids: ids, first: q ? byId || byText : index.rows[0] && index.rows[0].node };
+    return index.result;
+  }
+
+  function applyFilter() {
+    if (!state.search) return;
+    var q = state.query.toLowerCase();
+    var matches = searchNodes(state.search, q).ids;
+    graphCards.forEach(function (card) {
+      var dim = (state.filter === 'scene' && !card.scene) ||
+        (state.filter === 'branch' && !state.search.branches.has(card.id)) || (!!q && !matches.has(card.id));
+      if (card.dimmed === dim) return;
+      card.dimmed = dim;
+      if (card.element) card.element.classList.toggle('dim', dim);
     });
     invalidateOverview();
   }
@@ -2439,7 +2720,7 @@
     var mode = e.target.value;
     if (mode === state.layoutMode) return;
     try {
-      localStorage.setItem(viewKey(), JSON.stringify(currentView()));
+      if (!cancelLayout) localStorage.setItem(viewKey(), JSON.stringify(currentView()));
       localStorage.setItem(LAYOUT_MODE_KEY, mode);
     } catch (e) {}
     state.layoutMode = mode;
@@ -2451,15 +2732,8 @@
   };
   $('#q').oninput = function (e) { state.query = e.target.value.trim(); applyFilter(); };
   $('#q').onkeydown = function (e) {
-    if (e.key !== 'Enter') return;
-    var q = state.query.toLowerCase();
-    // 先按节点 id 找（支持前缀，比如 m3e35 / m3e35p4）
-    var byId = state.nodes.filter(function (n) {
-      return n.id.toLowerCase().indexOf(q) === 0;
-    })[0];
-    var hit = byId || state.nodes.filter(function (n) {
-      return (n.title + ' ' + (n.lines || []).map(function (l) { return (l.t || []).join(''); }).join(' ')).toLowerCase().indexOf(q) >= 0;
-    })[0];
+    if (e.key !== 'Enter' || !state.search) return;
+    var hit = searchNodes(state.search, state.query.toLowerCase()).first;
     if (hit) select(hit.id);
   };
 
@@ -2533,7 +2807,10 @@
   previewObserver.observe($('#gslot'));
 
   // 关闭剧情图：让服务端忘掉当前游戏，再回到首页
-  $('#closegraph').onclick = function () {
+  $('#closegraph').onclick = async function () {
+    stopLayout();
+    stopGeneration();
+    await Promise.all(positionWrites.values());
     fetch('/api/close', { method: 'POST' })
       .then(function () { location.href = location.pathname; })
       .catch(function () { location.reload(); });
@@ -2593,9 +2870,12 @@
 
   async function openPath(p) {
     if (state.busy) return;
+    var wasGenerating = gen.on || gen.starting;
+    stopGeneration();
     setBusy(true, '正在解析剧情…（第一次要几秒）');
     var t0 = Date.now();
     try {
+      await Promise.all(positionWrites.values());
       var r = await fetch('/api/open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2604,6 +2884,7 @@
       var j = await r.json();
       if (!j.ok) {
         setBusy(false);
+        if (wasGenerating) genRefresh();
         return toast(j.error || '打不开这个游戏');
       }
       state.gameId = j.gameId;
@@ -2771,7 +3052,29 @@
   })();
 
   // ------------------------------------------------------------ 逐节点生成
-  var gen = { on: false, queue: [], done: 0, total: 0, cur: null };
+  var gen = { on: false, starting: false, run: 0, queue: [], done: 0, total: 0, cur: null };
+
+  function stopGeneration() {
+    gen.run++;
+    clearTimeout(gen.timer);
+    clearTimeout(gen.watchdog);
+    if (gen.starting) genPlayerFree();
+    gen.on = gen.starting = false;
+    gen.queue = [];
+    gen.cur = null;
+    bgLeave();
+    gen.total = gen.done = gen.failed = gen.err = gen.warn = 0;
+    genBar();
+  }
+
+  // 成功保存本身已让出事件循环。交互或重排期间降速，异常重试也留出喘息时间。
+  function scheduleGenStep(run, retry) {
+    if (run !== gen.run || !gen.on) return;
+    var busy = graphMoving || !!cancelLayout || document.body.classList.contains('graph-dragging') ||
+      (navigator.scheduling && navigator.scheduling.isInputPending && navigator.scheduling.isInputPending());
+    if (!busy && !retry) return genStep(run);
+    gen.timer = setTimeout(function () { genStep(run); }, busy ? 50 : 20);
+  }
 
   function engineCounts() {
     return (gen.err ? ' · 引擎报错 ' + gen.err : '') +
@@ -2794,28 +3097,33 @@
   function markNode(id, pending) {
     if (pending) state.pendingCards.add(id);
     else state.pendingCards.delete(id);
-    var g = cardById.get(id);
-    if (g) {
-      g.classList.toggle('pending', g.pending = pending);
-      invalidateOverview();
+    var card = cardById.get(id);
+    if (card && card.pending !== pending) {
+      card.pending = pending;
+      if (card.element) card.element.classList.toggle('pending', pending);
+      refreshPendingCard(card);
     }
   }
 
   function markAllPending(ids) {
     state.pendingCards = new Set(ids);
     graphCards.forEach(function (card) {
-      card.classList.toggle('pending', card.pending = state.pendingCards.has(card.dataset.id));
+      card.pending = state.pendingCards.has(card.id);
+      if (card.element) card.element.classList.toggle('pending', card.pending);
     });
     invalidateOverview();
   }
 
   async function genRefresh() {
+    var run = gen.run;
     try {
       var j = await (await fetch('/api/pending')).json();
+      if (run !== gen.run || gen.on || gen.starting) return;
       gen.total = j.total || 0;
       gen.done = j.done || 0;
       gen.hasBase = !!j.hasBase;
-      gen.queue = (j.pending || []).slice();
+      // 栈尾对应下一个节点，补父节点和出队都不需要移动整张表。
+      gen.queue = (j.pending || []).slice().reverse();
       markAllPending(j.pending || []);
       genBar();
       if (gen.queue.length && !gen.on) genStart();
@@ -2826,7 +3134,7 @@
     return fetch('/api/state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: id, state: st }),
+      body: JSON.stringify({ gameId: state.gameId, id: id, state: st }),
     }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
@@ -2858,17 +3166,23 @@
   }
 
   function genStart() {
-    if (gen.on) return;
+    if (gen.on || gen.starting) return;
+    var run = ++gen.run;
+    gen.starting = true;
     gen.failedIds = new Set();
+    gen.completed = new Set();
+    gen.errors = [];
     gen.failed = gen.fix = 0;
     gen.err = gen.warn = 0;
     ensureGenPlayer();
     var tries = 0;
     (function waitEngine() {
+      if (run !== gen.run) return;
       var w = genWin();
       // 驱动脚本一注入就有 stageGenerate，但那时 $gameSwitches 这些都还没建出来，
       // 直接拍快照会抛 "Cannot set properties of null"。等 setupNewGame 跑完。
       if (w && w.stageGenerate && (w.stageReady || w.$gameSwitches)) {
+        gen.starting = false;
         gen.on = true;
         bgEnter();
         // 先补基准状态：深度 0 的节点都从「新游戏 + 起始地图」出发。
@@ -2877,6 +3191,7 @@
           genBar();
           if (!w.stageMakeBase) { gen.on = false; genBar(); bgLeave(); return; }
           w.stageMakeBase(function (e, st) {
+            if (run !== gen.run) return;
             if (e) {
               gen.on = false;
               genBar();
@@ -2885,9 +3200,11 @@
               return;
             }
             postState('__base__', st).then(function () {
+              if (run !== gen.run) return;
               gen.hasBase = true;
-              genStep();
+              scheduleGenStep(run);
             }, function () {
+              if (run !== gen.run) return;
               gen.on = false;
               genBar();
               bgLeave();
@@ -2896,28 +3213,33 @@
           });
           return;
         }
-        genStep();
+        scheduleGenStep(run);
         return;
       }
       if (++tries > 120) {
+        gen.starting = false;
+        genPlayerFree();
         genBar();
         toast('后台引擎没起来，生成已暂停');
         return;
       }
-      setTimeout(waitEngine, 300);
+      gen.timer = setTimeout(waitEngine, 300);
     })();
   }
 
-  function genStep() {
-    if (!gen.on) return;
+  function genStep(run) {
+    if (!gen.on || run !== gen.run) return;
+    // 已提前补齐的父节点如果也在原队列中，不能再生成或重复计数。
+    while (gen.queue.length && gen.completed.has(gen.queue[gen.queue.length - 1])) gen.queue.pop();
     if (!gen.queue.length) {
       gen.on = false;
       gen.cur = null;
       genBar();
       bgLeave();
+      if (pendingRedraw !== null) invalidateOverview();
       return;
     }
-    var id = gen.queue.shift();
+    var id = gen.queue.pop();
     gen.cur = id;
     genBar();
     var w = genWin();
@@ -2928,8 +3250,8 @@
       return;
     }
     var finished = false;
-    var wd = setTimeout(function () {
-      if (finished) return;
+    var wd = gen.watchdog = setTimeout(function () {
+      if (finished || run !== gen.run) return;
       finished = true;
       // 单个节点超时只跳过它，别把整条队列停掉
       var ww = genWin();
@@ -2937,7 +3259,7 @@
       gen.failed = (gen.failed || 0) + 1;
       gen.cur = null;
       genBar();
-      setTimeout(genStep, 20);
+      scheduleGenStep(run, true);
     }, 25000);
 
     function logFail(why, trace) {
@@ -2949,17 +3271,18 @@
           body: JSON.stringify({ id: id, why: why, trace: trace || '', at: Date.now() }),
         });
       } catch (e) {}
-      gen.errors = (gen.errors || []).concat([id + ' :: ' + why]);
+      gen.errors.push(id + ' :: ' + why);
     }
 
     w.stageGenerate(id, function (err, st, trace) {
-      if (finished) return;
+      if (finished || run !== gen.run) return;
       finished = true;
       clearTimeout(wd);
       if (err) {
         if (err === '__base__') {
           // 还没有基准状态：先把「新游戏 + 起始地图」拍下来，再重排这个节点
           w.stageMakeBase(function (e2, st2) {
+            if (run !== gen.run) return;
             if (e2) {
               gen.on = false;
               gen.cur = null;
@@ -2969,22 +3292,31 @@
               return;
             }
             postState('__base__', st2).then(function () {
-              gen.queue.unshift(id);
+              if (run !== gen.run) return;
+              gen.hasBase = true;
+              gen.queue.push(id);
               gen.cur = null;
               genBar();
-              setTimeout(genStep, 20);
+              scheduleGenStep(run);
+            }, function () {
+              if (run !== gen.run) return;
+              gen.on = false;
+              genBar();
+              bgLeave();
+              toast('基准状态保存失败');
             });
           });
           return;
         }
         // 父节点没生成：先把父节点插到队首，再重试自己
-        if (/^m\d/.test(err) && !gen.failedIds.has(err) && gen.fix < 40) {
+        if (/^(m|ce)\d/.test(err) && !gen.failedIds.has(err) && !gen.completed.has(err) && gen.fix < 40) {
           gen.fix = (gen.fix || 0) + 1;
-          gen.queue.unshift(id);
-          gen.queue.unshift(err);
+          if (!state.pendingCards.has(err)) gen.done = Math.max(0, gen.done - 1);
+          markNode(err, true);
+          gen.queue.push(id, err);
           gen.cur = null;
           genBar();
-          setTimeout(genStep, 20);
+          scheduleGenStep(run, true);
           return;
         }
         // 其余失败（超时、拿不到页面）：跳过，别让一个坏节点卡住整局
@@ -2992,15 +3324,17 @@
         gen.failed = (gen.failed || 0) + 1;
         gen.cur = null;
         genBar();
-        setTimeout(genStep, 20);
+        scheduleGenStep(run, true);
         return;
       }
       postState(id, st).then(function () {
+        if (run !== gen.run) return;
+        gen.completed.add(id);
         gen.done++;
         markNode(id, false);
-        genBar();
-        setTimeout(genStep, 20);
+        scheduleGenStep(run);
       }, function () {
+        if (run !== gen.run) return;
         gen.on = false;
         genBar();
         bgLeave();
